@@ -2,7 +2,7 @@
 
 Capture a book highlight or a web note from WhatsApp and append it as a row in a Google Sheet.
 
-The running service is a Python 3.12+ FastAPI app. Webhook handling, session storage, and the Sheets writer are still to be built on top of this skeleton. The behavioral contract lives in `.cursor/skills/`.
+The running service is a Python 3.12+ FastAPI app. It accepts WhatsApp webhooks and keeps an 8-hour session in SQLite. The sheet writer is still a separate step. The behavioral contract lives in `.cursor/skills/`.
 
 ## Contract
 
@@ -46,7 +46,7 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Fill `.env` with your own tokens, phone number, sheet, and timezone. Provide a Google service account either as `credentials.json` or as `GOOGLE_SERVICE_ACCOUNT_JSON_B64`. When the base64 value is set, it is used instead of the file. Startup creates the parent directory of `SQLITE_DB_PATH` and opens that SQLite file. Session tables are added with the session layer.
+Fill `.env` with your own tokens, phone number, sheet, and timezone. Provide a Google service account either as `credentials.json` or as `GOOGLE_SERVICE_ACCOUNT_JSON_B64`. When the base64 value is set, it is used instead of the file. Startup creates the parent directory of `SQLITE_DB_PATH` and opens that SQLite file, including the session table.
 
 ```bash
 uvicorn app.main:app --reload
@@ -55,6 +55,8 @@ uvicorn app.main:app --reload
 `GET /health` returns `{"status": "ok"}` when the process is up. `GET /ready` returns `{"status": "ok"}` after SQLite and the Sheets client are attached, and `503` with `{"status": "not_ready"}` before that. Readiness does not call the Google API.
 
 `GET /webhook` answers the Meta subscription challenge. `POST /webhook` checks `X-Hub-Signature-256`, ignores senders other than `ALLOWED_PHONE_NUMBER`, claims `message_id` in SQLite, and returns `200` before OCR or other external calls. A new message returns `{"status": "accepted"}`. A message with no id is queued under a hash of its sender, time, and content. The claim becomes permanent only after processing succeeds. A failed attempt releases it, and a restart drops unfinished claims. Media downloads stop at 15 MB while reading. Text replies are not sent again after an HTTP 5xx response. Connect failures, rate limits, and media reads are retried with backoff.
+
+A queued message then runs the orchestrator. `cancel` drops the pending draft and keeps the active book or URL. `reset` clears both. A note with no resource, or a book note with no page, is stored as a draft and the reply asks for the missing field. The draft keeps the original date. A finished note refreshes the 8-hour active resource. Until `app/sheets_service.py` exists, the sheet append is skipped.
 
 ## Docker
 
@@ -95,17 +97,21 @@ pytest
 ## Layout
 
 ```
+app/claude_service.py
 app/config.py
 app/database.py
 app/exceptions.py
 app/main.py
+app/orchestrator.py
 app/schemas.py
 app/sheets.py
 app/state.py
 app/webhook.py
 app/whatsapp_client.py
 docker/entrypoint.py
+tests/test_claude_service.py
 tests/test_config.py
+tests/test_orchestrator.py
 tests/test_schemas.py
 .env.example
 Dockerfile
