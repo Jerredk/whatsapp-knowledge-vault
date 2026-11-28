@@ -1,8 +1,8 @@
 # whatsapp-notetaker
 
-Capture a note from WhatsApp and append it as a row in a Google Sheet.
+Capture a book highlight or a web note from WhatsApp and append it as a row in a Google Sheet.
 
-This repository currently holds that contract as Cursor Agent Skills and a project rule. Implementation should follow those files.
+The running service is a Python 3.12+ FastAPI app. Webhook handling, session storage, and the Sheets writer are still to be built on top of this skeleton. The behavioral contract lives in `.cursor/skills/`.
 
 ## Contract
 
@@ -37,24 +37,76 @@ This repository currently holds that contract as Cursor Agent Skills and a proje
 - Default `Page` to `0` for URLs.
 - Run synchronous `gspread` calls with `asyncio.to_thread(...)`.
 
-## Configuration
+## Setup
 
-Copy `.env.example` to `.env` and fill the values locally. `.env` stays out of git.
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+```
+
+Fill `.env` with your own tokens, phone number, sheet, and timezone. Provide a Google service account either as `credentials.json` or as `GOOGLE_SERVICE_ACCOUNT_JSON_B64`. When the base64 value is set, it is used instead of the file. Startup creates the parent directory of `SQLITE_DB_PATH` and opens that SQLite file. Session tables are added with the session layer.
+
+```bash
+uvicorn app.main:app --reload
+```
+
+`GET /health` returns `{"status": "ok"}` when the process is up. `GET /ready` returns `{"status": "ok"}` after SQLite and the Sheets client are attached, and `503` with `{"status": "not_ready"}` before that. Readiness does not call the Google API.
+
+## Docker
+
+Create `.env` from `.env.example` first. `docker compose` refuses to start when that file is missing. `./credentials.json` must already be a file. Compose will not create it. A missing path fails the start instead of becoming a directory. When you only use `GOOGLE_SERVICE_ACCOUNT_JSON_B64`, the file can be empty; the app reads the base64 value.
+
+```bash
+docker compose up --build
+```
+
+The container listens on port 8000. The entrypoint starts as root only long enough to create `/app/data` and give it to uid 10001, then the server runs as that user.
+
+## Tests
+
+```bash
+ruff check .
+pytest
+```
+
+## Configuration
 
 | Variable | Purpose |
 | --- | --- |
-| `WHATSAPP_APP_SECRET` | Meta app secret for `X-Hub-Signature-256` |
-| `ALLOWED_PHONE_NUMBER` | Digits-only number allowed to create notes |
-| `SESSION_TTL_HOURS` | Rolling session length. Defaults to 8 |
+| `WHATSAPP_VERIFY_TOKEN` | Token you choose for the Meta webhook handshake |
+| `WHATSAPP_ACCESS_TOKEN` | Token used to call the WhatsApp Cloud API |
+| `WHATSAPP_PHONE_NUMBER_ID` | Meta phone number ID, not the handset number |
+| `WHATSAPP_APP_SECRET` | App secret for `X-Hub-Signature-256` |
+| `ALLOWED_PHONE_NUMBER` | Only this sender may create notes. Normalized to 7–15 digits; a leading `00` is removed |
+| `ANTHROPIC_API_KEY` | Key used to extract the note |
+| `CLAUDE_MODEL` | Claude model ID. Defaults to `claude-sonnet-4-6` |
 | `GOOGLE_SHEET_URL_OR_ID` | Sheet URL or spreadsheet ID |
-| `USER_TIMEZONE` | IANA timezone for the Date column |
+| `GOOGLE_WORKSHEET_NAME` | Tab name. Empty uses the first tab |
+| `GOOGLE_SERVICE_ACCOUNT_JSON_PATH` | Service-account file. Defaults to `./credentials.json` |
+| `GOOGLE_SERVICE_ACCOUNT_JSON_B64` | Optional base64 service-account JSON. When set, it replaces the file |
+| `USER_TIMEZONE` | IANA timezone for the Date column. Defaults to `UTC` |
+| `SQLITE_DB_PATH` | SQLite path. Defaults to `./data/state.db` |
+| `SESSION_TTL_HOURS` | Rolling session length. Defaults to `8` |
 
 ## Layout
 
 ```
+app/config.py
+app/exceptions.py
+app/main.py
+app/schemas.py
+app/sheets.py
+app/state.py
+docker/entrypoint.py
+tests/test_config.py
+tests/test_schemas.py
+.env.example
+Dockerfile
+docker-compose.yml
 .cursor/rules/whatsapp-notetaker.mdc
 .cursor/skills/whatsapp-webhook/SKILL.md
 .cursor/skills/session-state/SKILL.md
 .cursor/skills/sheets-schema/SKILL.md
-.env.example
 ```

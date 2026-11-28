@@ -15,4 +15,4 @@ Before implementing webhook, session, or Sheets behavior, read and follow:
 
 Keep `README.md` aligned with those skills when the contract changes.
 
-Never commit `.env` files, tokens, phone numbers, spreadsheet IDs, or service-account JSON. Read those from the environment.
+When a setting is added or renamed, update `app/config.py`, `.env.example`, and the configuration table in `README.md` together. Do not put phone numbers, tokens, spreadsheet IDs, or service-account JSON in source. Read them from the environment.

@@ -16,6 +16,7 @@ dist/
 build/
 
 # Local databases and Google credentials
+data/
 *.db
 *.sqlite
 *.sqlite3
