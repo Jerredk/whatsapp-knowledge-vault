@@ -1,0 +1,18 @@
+---
+description: Follow the WhatsApp notetaker skills and keep secrets out of the repository.
+alwaysApply: true
+---
+
+# WhatsApp notetaker
+
+This repository is the private GitHub project `Jerredk/whatsapp-notetaker`.
+
+Before implementing webhook, session, or Sheets behavior, read and follow:
+
+- `.cursor/skills/whatsapp-webhook/SKILL.md`
+- `.cursor/skills/session-state/SKILL.md`
+- `.cursor/skills/sheets-schema/SKILL.md`
+
+Keep `README.md` aligned with those skills when the contract changes.
+
+Never commit `.env` files, tokens, phone numbers, spreadsheet IDs, or service-account JSON. Read those from the environment.

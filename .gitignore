@@ -1,0 +1,27 @@
+# Secrets and local config
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Local databases and Google credentials
+*.db
+*.sqlite
+*.sqlite3
+credentials.json
+service-account*.json
+token.json
+
+# OS
+.DS_Store
