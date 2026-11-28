@@ -117,9 +117,13 @@ async def test_url_note_writes_page_zero_and_becomes_active(
     assert "Page: 0" in whatsapp.sent[-1][1]
 
 
-@pytest.mark.parametrize("reply", ["0", "42"])
+@pytest.mark.parametrize(
+    ("reply", "page"),
+    [("0", 0), ("42", 42), ("page 42", 42), ("p. 42", 42), ("pg 42", 42)],
+)
 async def test_book_highlight_asks_for_page_then_merges_reply(
     reply: str,
+    page: int,
     whatsapp: FakeWhatsApp,
     saved: list[Any],
     monkeypatch: pytest.MonkeyPatch,
@@ -157,7 +161,8 @@ async def test_book_highlight_asks_for_page_then_merges_reply(
     later = START + timedelta(minutes=5)
     await process_incoming_message(_event(reply, later, message_id="book-2"))
     assert len(saved) == 1
-    assert saved[0].page == int(reply)
+    assert saved[0].page == page
+    assert saved[0].resource == BOOK
     assert saved[0].snippet == SNIPPET
     assert saved[0].core_concept == CONCEPT
     assert saved[0].date == "2026-01-01 12:00"

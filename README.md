@@ -56,7 +56,7 @@ uvicorn app.main:app --reload
 
 `GET /webhook` answers the Meta subscription challenge. `POST /webhook` checks `X-Hub-Signature-256`, ignores senders other than `ALLOWED_PHONE_NUMBER`, claims `message_id` in SQLite, and returns `200` before OCR or other external calls. A new message returns `{"status": "accepted"}`. A message with no id is queued under a hash of its sender, time, and content. The claim becomes permanent only after processing succeeds. A failed attempt releases it, and a restart drops unfinished claims. Media downloads stop at 15 MB while reading. Text replies are not sent again after an HTTP 5xx response. Connect failures, rate limits, and media reads are retried with backoff.
 
-A queued message then runs the orchestrator. `cancel` drops the pending draft and keeps the active book or URL. `reset` clears both. A note with no resource, or a book note with no page, is stored as a draft and the reply asks for the missing field. The draft keeps the original date. A finished note refreshes the 8-hour active resource. Until `app/sheets_service.py` exists, the sheet append is skipped.
+A queued message then runs the orchestrator. `cancel` drops the pending draft and keeps the active book or URL. `reset` clears both. A note with no resource, or a book note with no page, is stored as a draft and the reply asks for the missing field. The draft keeps the original date. A finished note refreshes the 8-hour active resource and appends one row. Startup checks the header row unless `TESTING=true`. If Google denies access, share the spreadsheet with the service account `client_email` as an Editor. An empty `GOOGLE_WORKSHEET_NAME` uses the first worksheet.
 
 ## Docker
 
@@ -105,6 +105,7 @@ app/main.py
 app/orchestrator.py
 app/schemas.py
 app/sheets.py
+app/sheets_service.py
 app/state.py
 app/webhook.py
 app/whatsapp_client.py
@@ -113,6 +114,7 @@ tests/test_claude_service.py
 tests/test_config.py
 tests/test_orchestrator.py
 tests/test_schemas.py
+tests/test_sheets_service.py
 .env.example
 Dockerfile
 docker-compose.yml

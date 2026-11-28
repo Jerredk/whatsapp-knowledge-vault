@@ -178,6 +178,9 @@ def test_url_page_is_zero_when_the_model_omits_it() -> None:
     [
         ("42", "page", 42),
         ("0", "page", 0),
+        ("page 42", "page", 42),
+        ("p. 42", "page", 42),
+        ("pg 42", "page", 42),
         ("Thinking in Systems", "resource", "Thinking in Systems"),
     ],
 )
@@ -200,6 +203,9 @@ async def test_clarification_keeps_snippet_and_merges_reply(
     assert result.cleaned_snippet == SNIPPET
     assert result.core_concept == CONCEPT
     assert getattr(result, field) == expected
+    if field == "page":
+        assert result.resource is None
+        assert result.is_new_resource is False
     if field == "resource":
         assert result.resource_type == "book"
         assert result.is_new_resource is True

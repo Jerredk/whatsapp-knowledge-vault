@@ -4,6 +4,7 @@ import asyncio
 import importlib
 import json
 import logging
+import os
 import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -21,9 +22,10 @@ from app.database import (
     mark_message_done,
     release_message,
 )
-from app.exceptions import ConfigurationError
+from app.exceptions import ConfigurationError, ExternalServiceError
 from app.schemas import IncomingMessageEvent
 from app.sheets import build_sheets_client
+from app.sheets_service import ensure_headers
 from app.webhook import parse_incoming_messages, secrets_equal, signature_is_valid
 from app.whatsapp_client import WhatsAppClient
 
@@ -84,11 +86,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         try:
             info = settings.google_service_account_info()
             app.state.sheets = await asyncio.to_thread(build_sheets_client, info)
+            if os.environ.get("TESTING", "").strip().lower() != "true":
+                await ensure_headers()
         except ValueError as exc:
             logger.exception("Google Sheets client could not be built")
             raise ConfigurationError(str(exc)) from exc
         except ConfigurationError:
             logger.exception("Google Sheets client could not be built")
+            raise
+        except ExternalServiceError:
+            logger.exception(
+                "Google Sheets rejected startup. Share the spreadsheet with the "
+                "service account client_email as an Editor."
+            )
             raise
         logger.info(
             "startup complete timezone=%s session_ttl_hours=%s",

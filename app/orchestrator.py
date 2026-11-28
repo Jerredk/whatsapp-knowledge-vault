@@ -1,6 +1,5 @@
 """Turn a WhatsApp message into a sheet row, a clarification, or a session command."""
 
-import importlib
 import logging
 from datetime import UTC, datetime
 from typing import Any
@@ -23,6 +22,7 @@ from app.schemas import (
     SheetEntry,
     format_sheet_timestamp,
 )
+from app.sheets_service import append_entry as write_sheet_entry
 from app.whatsapp_client import WhatsAppClient
 
 logger = logging.getLogger("whatsapp_notetaker")
@@ -55,16 +55,8 @@ async def process_incoming_message(event: IncomingMessageEvent) -> None:
 
 
 async def append_sheet_entry(entry: SheetEntry) -> None:
-    """Append one row when the sheet writer is installed."""
-    if importlib.util.find_spec("app.sheets_service") is None:
-        logger.info("sheet append skipped; sheets writer is not installed")
-        return
-    module = importlib.import_module("app.sheets_service")
-    append = getattr(module, "append_entry", None)
-    if append is None:
-        logger.info("sheet append skipped; append_entry is missing")
-        return
-    await append(entry)
+    """Append one completed note to the configured worksheet."""
+    await write_sheet_entry(entry)
 
 
 async def _handle_message(event: IncomingMessageEvent) -> None:

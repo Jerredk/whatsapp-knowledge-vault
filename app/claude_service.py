@@ -20,6 +20,7 @@ SUPPORTED_IMAGE_MIME_TYPES = frozenset(
     {"image/jpeg", "image/png", "image/webp", "image/gif"}
 )
 _PAGE_REPLY = re.compile(r"\d+")
+_PAGE_PHRASE = re.compile(r"(?:page|pg|p)\.?\s*#?\s*(\d+)", re.IGNORECASE)
 _STATED_PAGE = re.compile(r"\b(?:page|pg|p)\.?\s*#?\s*(\d+)\b", re.IGNORECASE)
 _URL_REPLY = re.compile(r"https?://", re.IGNORECASE)
 
@@ -51,8 +52,9 @@ def build_system_prompt(
             "Use a page printed on the photograph only when that text states no page.",
             "If neither source states a page, page is null. Page 0 is a valid page.",
             "When a pending draft is present, the user message supplies the missing",
-            "resource and/or page. Keep that draft's cleaned_snippet and core_concept.",
-            "Accept 0 as an integer page. Do not replace the draft with a new quote.",
+            "resource and/or page. A reply that is only 42, 0, page 42, p. 42, or",
+            "pg 42 sets the page and keeps the draft resource. Keep that draft's",
+            "cleaned_snippet and core_concept. Do not replace the draft with a new quote.",
             f"Active resource: {active_resource or 'none'}",
             f"Active resource type: {active_resource_type or 'none'}",
             f"Pending draft: {draft_text}",
@@ -232,6 +234,18 @@ def _coerce_tool_input(raw: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
+def _clarification_page(reply: str) -> int | None:
+    """Return a page when the whole reply is 42, 0, page 42, p. 42, or pg 42."""
+    if not reply:
+        return None
+    if _PAGE_REPLY.fullmatch(reply):
+        return int(reply)
+    match = _PAGE_PHRASE.fullmatch(reply)
+    if match is None:
+        return None
+    return int(match.group(1))
+
+
 def _stated_page(text: str | None) -> int | None:
     """Return a page the user wrote, such as 42, page 42, p. 42, or pg 42."""
     if not isinstance(text, str):
@@ -286,8 +300,9 @@ def _merge_clarification(
     if isinstance(concept, str):
         updates["core_concept"] = concept
     reply = text.strip() if isinstance(text, str) else ""
-    if _PAGE_REPLY.fullmatch(reply):
-        updates["page"] = int(reply)
+    page = _clarification_page(reply)
+    if page is not None:
+        updates["page"] = page
         updates["is_new_resource"] = False
         _keep_draft_resource(pending_draft, result, updates)
     elif reply and _URL_REPLY.search(reply):
