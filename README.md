@@ -54,6 +54,8 @@ uvicorn app.main:app --reload
 
 `GET /health` returns `{"status": "ok"}` when the process is up. `GET /ready` returns `{"status": "ok"}` after SQLite and the Sheets client are attached, and `503` with `{"status": "not_ready"}` before that. Readiness does not call the Google API.
 
+`GET /webhook` answers the Meta subscription challenge. `POST /webhook` checks `X-Hub-Signature-256`, ignores senders other than `ALLOWED_PHONE_NUMBER`, claims `message_id` in SQLite, and returns `200` before OCR or other external calls. A new message returns `{"status": "accepted"}`. A message with no id is queued under a hash of its sender, time, and content. The claim becomes permanent only after processing succeeds. A failed attempt releases it, and a restart drops unfinished claims. Media downloads stop at 15 MB while reading. Text replies are not sent again after an HTTP 5xx response. Connect failures, rate limits, and media reads are retried with backoff.
+
 ## Docker
 
 Create `.env` from `.env.example` first. `docker compose` refuses to start when that file is missing. `./credentials.json` must already be a file. Compose will not create it. A missing path fails the start instead of becoming a directory. When you only use `GOOGLE_SERVICE_ACCOUNT_JSON_B64`, the file can be empty; the app reads the base64 value.
@@ -94,11 +96,14 @@ pytest
 
 ```
 app/config.py
+app/database.py
 app/exceptions.py
 app/main.py
 app/schemas.py
 app/sheets.py
 app/state.py
+app/webhook.py
+app/whatsapp_client.py
 docker/entrypoint.py
 tests/test_config.py
 tests/test_schemas.py

@@ -30,6 +30,19 @@ _SECRET_FIELDS = (
 )
 
 
+def normalize_phone_number(raw: str) -> str:
+    """Strip formatting and a leading 00 prefix. The result is 7 to 15 digits."""
+    digits = _PHONE_FORMATTING.sub("", raw.strip())
+    if digits.isdigit() and digits.startswith("00"):
+        digits = digits[2:]
+    if not digits.isdigit() or not _MIN_PHONE_DIGITS <= len(digits) <= _MAX_PHONE_DIGITS:
+        raise ValueError(
+            "Phone number must contain 7 to 15 digits after removing +, spaces, dashes, "
+            "and parentheses. A leading 00 prefix is removed."
+        )
+    return digits
+
+
 def format_settings_errors(exc: ValidationError) -> str:
     """Turn a pydantic validation error into a list of environment variables to fix."""
     lines = [
@@ -154,16 +167,14 @@ class Settings(BaseSettings):
     @property
     def normalized_allowed_phone(self) -> str:
         """Return ALLOWED_PHONE_NUMBER as 7 to 15 digits."""
-        digits = _PHONE_FORMATTING.sub("", self.allowed_phone_number.strip())
-        if digits.isdigit() and digits.startswith("00"):
-            digits = digits[2:]
-        if not digits.isdigit() or not _MIN_PHONE_DIGITS <= len(digits) <= _MAX_PHONE_DIGITS:
+        try:
+            return normalize_phone_number(self.allowed_phone_number)
+        except ValueError as exc:
             raise ValueError(
                 "ALLOWED_PHONE_NUMBER must contain 7 to 15 digits after removing +, "
                 "spaces, dashes, and parentheses. A leading 00 prefix is removed. "
                 f"Received {self.allowed_phone_number!r}."
-            )
-        return digits
+            ) from exc
 
     @property
     def google_spreadsheet_id(self) -> str:
