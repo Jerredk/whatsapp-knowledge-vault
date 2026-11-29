@@ -65,9 +65,7 @@ class SheetEntry(BaseModel):
                 "date must be YYYY-MM-DD HH:mm, for example 2026-01-01 09:30."
             ) from exc
         if parsed.strftime(SHEET_DATETIME_FORMAT) != value:
-            raise ValueError(
-                "date must be YYYY-MM-DD HH:mm, for example 2026-01-01 09:30."
-            )
+            raise ValueError("date must be YYYY-MM-DD HH:mm, for example 2026-01-01 09:30.")
         return value
 
     def as_row(self) -> list[str]:

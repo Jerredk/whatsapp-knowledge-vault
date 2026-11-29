@@ -45,9 +45,7 @@ def normalize_phone_number(raw: str) -> str:
 
 def format_settings_errors(exc: ValidationError) -> str:
     """Turn a pydantic validation error into a list of environment variables to fix."""
-    lines = [
-        "Invalid configuration. Set the variables below in the environment or in .env:"
-    ]
+    lines = ["Invalid configuration. Set the variables below in the environment or in .env:"]
     for error in exc.errors():
         location = [str(part) for part in error["loc"] if part != "__root__"]
         name = "_".join(location).upper() if location else "SETTINGS"
@@ -182,8 +180,7 @@ class Settings(BaseSettings):
         raw = self.google_sheet_url_or_id.strip()
         if not raw:
             raise ValueError(
-                "GOOGLE_SHEET_URL_OR_ID is empty. Paste a Google Sheets URL "
-                "or the spreadsheet ID."
+                "GOOGLE_SHEET_URL_OR_ID is empty. Paste a Google Sheets URL or the spreadsheet ID."
             )
         published = _SHEETS_PUBLISHED_ID.search(raw)
         if published:

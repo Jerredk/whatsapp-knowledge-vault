@@ -16,9 +16,7 @@ from app.schemas import ExtractionResult
 logger = logging.getLogger("whatsapp_notetaker")
 
 TOOL_NAME = "record_extracted_note"
-SUPPORTED_IMAGE_MIME_TYPES = frozenset(
-    {"image/jpeg", "image/png", "image/webp", "image/gif"}
-)
+SUPPORTED_IMAGE_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/webp", "image/gif"})
 _PAGE_REPLY = re.compile(r"\d+")
 _PAGE_PHRASE = re.compile(r"(?:page|pg|p)\.?\s*#?\s*(\d+)", re.IGNORECASE)
 _STATED_PAGE = re.compile(r"\b(?:page|pg|p)\.?\s*#?\s*(\d+)\b", re.IGNORECASE)

@@ -72,9 +72,7 @@ def test_spreadsheet_id_from_url() -> None:
 
 def test_spreadsheet_id_from_published_url() -> None:
     settings = _settings(
-        google_sheet_url_or_id=(
-            "https://docs.google.com/spreadsheets/d/e/2PACX-1a2b3c/pubhtml"
-        )
+        google_sheet_url_or_id=("https://docs.google.com/spreadsheets/d/e/2PACX-1a2b3c/pubhtml")
     )
     assert settings.google_spreadsheet_id == "2PACX-1a2b3c"
 
@@ -86,7 +84,13 @@ def test_spreadsheet_id_from_raw_value() -> None:
 
 @pytest.mark.parametrize(
     "raw",
-    ["", "   ", "https://example.com/not-a-sheet", "not an id", "https://docs.google.com/spreadsheets/d/e"],
+    [
+        "",
+        "   ",
+        "https://example.com/not-a-sheet",
+        "not an id",
+        "https://docs.google.com/spreadsheets/d/e",
+    ],
 )
 def test_spreadsheet_id_rejects_empty_or_malformed(raw: str) -> None:
     settings = _settings(google_sheet_url_or_id=raw)
