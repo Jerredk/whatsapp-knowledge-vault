@@ -154,28 +154,3 @@ pytest -v
 ```
 
 The tests use an in-memory service-account key and do not call WhatsApp, Anthropic, or Google.
-
-## Layout
-
-```
-app/claude_service.py
-app/config.py
-app/database.py
-app/exceptions.py
-app/main.py
-app/orchestrator.py
-app/schemas.py
-app/sheets.py
-app/sheets_service.py
-app/state.py
-app/webhook.py
-app/whatsapp_client.py
-docker/entrypoint.py
-tests/test_e2e.py
-.github/workflows/ci.yml
-.env.example
-Dockerfile
-docker-compose.yml
-```
-
-The behavioral details also live in `.cursor/skills/`.
