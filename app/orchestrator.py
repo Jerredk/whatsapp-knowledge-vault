@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from app.claude_service import ClaudeService
+from app.claude_service import ClaudeService, restore_draft_copy
 from app.config import get_settings, normalize_phone_number
 from app.database import (
     clear_pending_draft,
@@ -34,6 +34,10 @@ _NO_PREVIOUS_REPLY = (
     "No previous resource found in this session. Please enter the book title, source name, or URL."
 )
 _FAILURE_REPLY = "I couldn't save that note. Please try again."
+_ACTION_PROMPT = (
+    "What Action Item (To read / To watch / To listen / Remember / None) "
+    "and Priority (1-5, default 3) should I set?"
+)
 _RESOURCE_TYPES = frozenset({"book", "linkedin", "video", "article", "other", "unknown"})
 _ACTION_ITEMS = frozenset({"None", "To read", "To watch", "To listen", "Remember"})
 _SAME_REPLIES = frozenset(
@@ -94,13 +98,14 @@ async def _handle_message(event: IncomingMessageEvent) -> None:
     session = await get_session(phone)
     last_resource = session["last_completed_resource"] if session else None
     last_type = session["last_completed_resource_type"] if session else None
+    last_author = session["last_completed_author"] if session else None
     stored_draft = session["pending_draft"] if session else None
     if (
         event.message_type == "text"
         and _is_same_reply(event.text_body)
         and _resource_missing(stored_draft)
     ):
-        await _apply_same_reply(phone, moment, stored_draft, last_resource, last_type)
+        await _apply_same_reply(phone, moment, stored_draft, last_resource, last_type, last_author)
         return
 
     image_bytes: bytes | None = None
@@ -110,7 +115,8 @@ async def _handle_message(event: IncomingMessageEvent) -> None:
         if not event.media_id:
             raise ExternalServiceError("WhatsApp image did not include a media id.")
         image_bytes, image_mime = await _whatsapp().download_media(event.media_id)
-        note_text = event.caption
+        caption = event.caption
+        note_text = caption if isinstance(caption, str) and caption.strip() else None
 
     result = await ClaudeService().extract_note_data(
         text=note_text,
@@ -119,8 +125,11 @@ async def _handle_message(event: IncomingMessageEvent) -> None:
         last_completed_resource=last_resource,
         last_completed_resource_type=last_type,
         pending_draft=_claude_draft(stored_draft),
+        last_completed_author=last_author,
     )
-    await _route_capture(phone, moment, stored_draft, _capture_from_result(result), last_resource)
+    capture = _capture_from_result(result)
+    capture["from_image"] = event.message_type == "image"
+    await _route_capture(phone, moment, stored_draft, capture, last_resource)
 
 
 async def _apply_same_reply(
@@ -129,6 +138,7 @@ async def _apply_same_reply(
     stored_draft: dict[str, Any] | None,
     last_resource: str | None,
     last_type: str | None,
+    last_author: str | None,
 ) -> None:
     """Fill the open draft from the last saved resource without calling Claude."""
     if not isinstance(stored_draft, dict):
@@ -137,15 +147,20 @@ async def _apply_same_reply(
         await _send(phone, _NO_PREVIOUS_REPLY)
         return
     resource_type = last_type if last_type in _RESOURCE_TYPES else "unknown"
+    draft_author = stored_draft.get("author")
+    author = draft_author if _author_text(draft_author) else _author_text(last_author)
     capture = {
         "resource": last_resource.strip(),
         "resource_type": resource_type,
+        "author": author,
         "page_or_link": stored_draft.get("page_or_link"),
         "snippet": _text(stored_draft.get("snippet"), stored_draft.get("cleaned_snippet")),
         "core_concept": _text(stored_draft.get("core_concept")),
         "action_item": _action_item(stored_draft.get("action_item")),
+        "action_item_explicit": bool(stored_draft.get("action_item_explicit")),
         "priority": _priority(stored_draft.get("priority")),
     }
+    restore_draft_copy(capture, stored_draft)
     await _route_capture(phone, moment, stored_draft, capture, last_resource)
 
 
@@ -156,6 +171,7 @@ async def _route_capture(
     capture: dict[str, Any],
     last_resource: str | None,
 ) -> None:
+    restore_draft_copy(capture, stored_draft)
     date = _sheet_date(moment, stored_draft)
     resource = capture["resource"].strip() if isinstance(capture["resource"], str) else ""
     resource_type = (
@@ -163,22 +179,34 @@ async def _route_capture(
     )
     draft = _draft_payload(date, resource or None, resource_type, capture)
     if resource == "":
-        await save_pending_draft(phone, draft)
-        await _send(phone, _resource_reply(last_resource))
+        await _ask(phone, _resource_reply(last_resource), draft, capture, stored_draft)
         return
+    author = _author_text(capture.get("author"))
+    if resource_type == "book" and author is None:
+        draft["author"] = None
+        await _ask(phone, _author_reply(resource), draft, capture, stored_draft)
+        return
+    if resource_type != "book":
+        author = author or "Unknown"
     if resource_type == "book":
         page = _book_page(capture["page_or_link"])
         if page is None:
+            draft["author"] = author
             draft["page_or_link"] = None
-            await save_pending_draft(phone, draft)
-            await _send(phone, _page_reply(resource))
+            await _ask(phone, _page_reply(resource), draft, capture, stored_draft)
             return
         page_or_link: str | int = page
     else:
         page_or_link = _online_link(capture["page_or_link"], resource)
+    if _needs_action_prompt(capture, stored_draft):
+        draft["author"] = author
+        draft["page_or_link"] = page_or_link
+        await _ask(phone, _ACTION_PROMPT, draft, capture, stored_draft)
+        return
     entry = SheetEntry(
         date=date,
         resource=resource,
+        author=author or "Unknown",
         page_or_link=page_or_link,
         snippet=capture["snippet"],
         core_concept=capture["core_concept"],
@@ -186,7 +214,7 @@ async def _route_capture(
         priority=_priority(capture["priority"]),
     )
     await append_sheet_entry(entry)
-    await set_last_completed_resource(phone, entry.resource, resource_type)
+    await set_last_completed_resource(phone, entry.resource, resource_type, entry.author)
     await clear_pending_draft(phone)
     await _send(phone, _saved_reply(entry))
 
@@ -194,11 +222,13 @@ async def _route_capture(
 def _capture_from_result(result: ExtractionResult) -> dict[str, Any]:
     return {
         "resource": result.resource,
+        "author": result.author,
         "resource_type": result.resource_type,
         "page_or_link": result.page_or_link,
         "snippet": result.cleaned_snippet,
         "core_concept": result.core_concept,
         "action_item": result.action_item,
+        "action_item_explicit": result.action_item_explicit,
         "priority": result.priority,
     }
 
@@ -212,11 +242,14 @@ def _draft_payload(
     return {
         "date": date,
         "resource": resource,
+        "author": capture.get("author"),
         "resource_type": resource_type,
         "page_or_link": capture["page_or_link"],
         "snippet": capture["snippet"],
         "core_concept": capture["core_concept"],
         "action_item": _action_item(capture["action_item"]),
+        "action_item_explicit": bool(capture.get("action_item_explicit")),
+        "awaiting_action": _needs_action_prompt(capture, None),
         "priority": _priority(capture["priority"]),
     }
 
@@ -231,11 +264,14 @@ def _claude_draft(draft: dict[str, Any] | None) -> dict[str, Any] | None:
     return {
         "date": draft.get("date"),
         "resource": draft.get("resource"),
+        "author": draft.get("author"),
         "resource_type": resource_type,
         "page_or_link": draft.get("page_or_link", draft.get("page")),
         "cleaned_snippet": _text(draft.get("cleaned_snippet"), draft.get("snippet")),
         "core_concept": _text(draft.get("core_concept")),
         "action_item": _action_item(draft.get("action_item")),
+        "action_item_explicit": bool(draft.get("action_item_explicit")),
+        "awaiting_action": bool(draft.get("awaiting_action")),
         "priority": _priority(draft.get("priority")),
     }
 
@@ -258,6 +294,37 @@ def _resource_reply(last_resource: str | None) -> str:
     return "Which resource is this from? (Reply with the book title, source name, or URL)"
 
 
+def _needs_action_prompt(capture: dict[str, Any], stored_draft: dict[str, Any] | None) -> bool:
+    if capture.get("action_item_explicit"):
+        return False
+    if capture.get("from_image"):
+        return True
+    return isinstance(stored_draft, dict) and bool(stored_draft.get("awaiting_action"))
+
+
+async def _ask(
+    phone: str,
+    prompt: str,
+    draft: dict[str, Any],
+    capture: dict[str, Any],
+    stored_draft: dict[str, Any] | None,
+) -> None:
+    """Save the draft and ask for the next missing field."""
+    if _needs_action_prompt(capture, stored_draft):
+        draft["awaiting_action"] = True
+        draft["action_item_explicit"] = False
+        draft["action_item"] = "None"
+        draft["priority"] = get_settings().default_priority
+        if prompt != _ACTION_PROMPT:
+            prompt = f"{prompt}\n{_ACTION_PROMPT}"
+    await save_pending_draft(phone, draft)
+    await _send(phone, prompt)
+
+
+def _author_reply(resource: str) -> str:
+    return f"Who is the author of '{resource}'?"
+
+
 def _page_reply(resource: str) -> str:
     return f"Which page of '{resource}' is this from? (Reply 0 if unnumbered)"
 
@@ -267,6 +334,7 @@ def _saved_reply(entry: SheetEntry) -> str:
         [
             "Saved.",
             f"Resource: {entry.resource}",
+            f"Author: {entry.author}",
             f"Page/Link: {entry.page_or_link}",
             f"Action Item: {entry.action_item}",
             f"Priority: {entry.priority}",
@@ -284,6 +352,12 @@ def _resource_missing(draft: dict[str, Any] | None) -> bool:
 
 def _is_same_reply(text: str | None) -> bool:
     return isinstance(text, str) and text.strip().casefold() in _SAME_REPLIES
+
+
+def _author_text(value: object) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
 
 
 def _book_page(value: object) -> int | None:

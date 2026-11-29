@@ -71,6 +71,8 @@ def _note(**overrides: Any) -> ExtractionResult:
         "use_previous_resource": False,
     }
     payload.update(overrides)
+    if payload.get("resource_type") == "book" and "author" not in overrides:
+        payload["author"] = "Donella H. Meadows"
     return ExtractionResult.model_validate(payload)
 
 
@@ -251,8 +253,77 @@ async def test_second_quote_asks_for_resource_and_same_asks_for_the_page(
     assert resolved["pending_draft"]["page_or_link"] is None
     assert resolved["pending_draft"]["snippet"] == SECOND
     assert resolved["pending_draft"]["action_item"] == "To read"
+    assert resolved["pending_draft"]["author"] == "Donella H. Meadows"
     assert resolved["last_completed_resource"] == BOOK
+    assert resolved["last_completed_author"] == "Donella H. Meadows"
     assert len(saved) == 1
+
+
+async def test_unknown_book_author_is_requested_before_the_page(
+    whatsapp: FakeWhatsApp,
+    saved: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    title = "Workshop Notes"
+
+    async def extract(self: Any, **kwargs: Any) -> ExtractionResult:
+        draft = kwargs["pending_draft"]
+        if draft is None:
+            return _note(resource=title, page_or_link=None, author=None)
+        return _merge_reply(kwargs)
+
+    _patch_extract(monkeypatch, extract)
+    await process_incoming_message(_event(title, START, message_id="author-1"))
+    assert whatsapp.sent[-1][1] == f"Who is the author of '{title}'?"
+    waiting = await get_session(PHONE)
+    assert waiting is not None
+    assert waiting["pending_draft"]["resource"] == title
+    assert waiting["pending_draft"]["author"] is None
+    assert saved == []
+
+    named = START + timedelta(minutes=1)
+    await process_incoming_message(_event("Ada Lovelace", named, message_id="author-2"))
+    assert f"Which page of '{title}'" in whatsapp.sent[-1][1]
+    authored = await get_session(PHONE)
+    assert authored is not None
+    assert authored["pending_draft"]["author"] == "Ada Lovelace"
+    assert authored["pending_draft"]["resource"] == title
+    assert saved == []
+
+
+@pytest.mark.parametrize("reply", ["42", "same"])
+async def test_clarification_reply_keeps_the_original_concept(
+    reply: str,
+    whatsapp: FakeWhatsApp,
+    saved: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def extract(self: Any, **kwargs: Any) -> ExtractionResult:
+        if kwargs["pending_draft"] is None:
+            return _note(page_or_link=None)
+        return _note(
+            page_or_link=42 if reply == "42" else None,
+            cleaned_snippet="Unknown",
+            core_concept="Unknown",
+        )
+
+    _patch_extract(monkeypatch, extract)
+    await process_incoming_message(_event("first quote", START, message_id=f"{reply}-1"))
+    assert saved == []
+    assert f"Which page of '{BOOK}'" in whatsapp.sent[-1][1]
+
+    await process_incoming_message(_event(reply, START, message_id=f"{reply}-2"))
+    session = await get_session(PHONE)
+    assert session is not None
+    draft = session["pending_draft"]
+    if reply == "42":
+        assert saved[0].core_concept == CONCEPT
+        assert saved[0].snippet == SNIPPET
+        assert draft is None
+    else:
+        assert saved == []
+        assert draft["core_concept"] == CONCEPT
+        assert draft["snippet"] == SNIPPET
 
 
 async def test_same_without_a_previous_resource_asks_for_a_name(
@@ -314,12 +385,14 @@ async def test_online_bookmarks_save_action_and_priority(
     assert len(saved) == 1
     assert saved[0].resource == resource
     assert saved[0].page_or_link == link
+    assert saved[0].author == "Unknown"
     assert saved[0].action_item == action
     assert saved[0].priority == priority
     assert saved[0].snippet == SNIPPET
     confirmation = whatsapp.sent[-1][1]
     assert f"Resource: {resource}" in confirmation
     assert f"Page/Link: {link}" in confirmation
+    assert "Author: Unknown" in confirmation
     assert f"Action Item: {action}" in confirmation
     assert f"Priority: {priority}" in confirmation
     assert f"Core concept: {CONCEPT}" in confirmation
@@ -397,12 +470,104 @@ async def test_image_downloads_media_and_saves_the_highlight(
     )
 
     assert whatsapp.downloads == ["media-1"]
+    assert saved == []
+    assert whatsapp.sent[-1][1] == (
+        "What Action Item (To read / To watch / To listen / Remember / None) "
+        "and Priority (1-5, default 3) should I set?"
+    )
+    waiting = await get_session(PHONE)
+    assert waiting is not None
+    assert waiting["pending_draft"]["page_or_link"] == 4
+    assert waiting["pending_draft"]["action_item"] == "None"
+    assert waiting["pending_draft"]["priority"] == 3
+
+
+async def test_captioned_image_saves_action_and_priority(
+    whatsapp: FakeWhatsApp,
+    saved: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    caption = "To read, priority 5, page 18"
+
+    async def extract(self: Any, **kwargs: Any) -> ExtractionResult:
+        assert kwargs["text"] == caption
+        assert kwargs["image_bytes"] == b"page-bytes"
+        return finalize_extraction(
+            {
+                "resource": BOOK,
+                "resource_type": "book",
+                "page_or_link": None,
+                "cleaned_snippet": SNIPPET,
+                "core_concept": CONCEPT,
+                "action_item": "None",
+                "priority": 3,
+            },
+            text=kwargs["text"],
+            last_completed_resource=None,
+            last_completed_resource_type=None,
+            pending_draft=None,
+            has_image=True,
+        )
+
+    _patch_extract(monkeypatch, extract)
+    await process_incoming_message(
+        _event(
+            None,
+            START,
+            message_id="image-caption",
+            message_type="image",
+            media_id="media-caption",
+            caption=caption,
+        )
+    )
+
     assert len(saved) == 1
-    assert saved[0].snippet == "Highlighted lines."
-    assert saved[0].page_or_link == 4
     assert saved[0].action_item == "To read"
     assert saved[0].priority == 5
-    assert "Limits matter." in whatsapp.sent[-1][1]
+    assert saved[0].page_or_link == 18
+    assert "Action Item: To read" in whatsapp.sent[-1][1]
+    assert "Priority: 5" in whatsapp.sent[-1][1]
+
+
+async def test_uncaptioned_image_asks_for_action_then_saves_the_reply(
+    whatsapp: FakeWhatsApp,
+    saved: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def extract(self: Any, **kwargs: Any) -> ExtractionResult:
+        if kwargs["image_bytes"] is not None:
+            assert kwargs["text"] is None
+            return _note(
+                page_or_link=18,
+                cleaned_snippet="Highlighted lines.",
+                core_concept="Limits matter.",
+            )
+        return _merge_reply(kwargs)
+
+    _patch_extract(monkeypatch, extract)
+    await process_incoming_message(
+        _event(
+            None,
+            START,
+            message_id="image-plain",
+            message_type="image",
+            media_id="media-plain",
+        )
+    )
+    assert saved == []
+    assert whatsapp.sent[-1][1] == (
+        "What Action Item (To read / To watch / To listen / Remember / None) "
+        "and Priority (1-5, default 3) should I set?"
+    )
+
+    await process_incoming_message(_event("Remember, 4", START, message_id="image-action"))
+    assert len(saved) == 1
+    assert saved[0].action_item == "Remember"
+    assert saved[0].priority == 4
+    assert saved[0].page_or_link == 18
+    assert saved[0].snippet == "Highlighted lines."
+    assert "Action Item: Remember" in whatsapp.sent[-1][1]
+    assert "Priority: 4" in whatsapp.sent[-1][1]
 
 
 async def test_claude_failure_sends_an_error_reply(

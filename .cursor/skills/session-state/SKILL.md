@@ -1,6 +1,10 @@
 ---
 name: session-state
-description: Rules for SQLite 8-hour rolling resource context, session commands, and clarification loops.
+description: Rules for SQLite capture state, explicit resources, and clarification loops.
 ---
 
-Maintain per-user state in SQLite with a rolling TTL configured by `SESSION_TTL_HOURS` (default 8). Inherit `active_resource` unless a new book/URL is stated or expired. `book <title>`, `url <link>`, and `resource <title or link>` replace the active resource. An open draft keeps its passage: a book asks for the page again, and a URL saves the draft at page 0. Save partial entries to `pending_draft_json` when `resource` or book `page` is missing, accept `"0"` as a valid page, and handle `"cancel"` (clear draft only) and `"reset"` (clear active resource and draft).
+Every new capture must establish its `resource` in the message or in the clarification loop. Do not inherit a resource from an 8-hour window or from the previous note.
+
+Store `last_completed_resource`, `last_completed_resource_type`, and `last_completed_author` in SQLite after a note is saved. If the user replies `same`, `same as last`, `previous`, or `ditto`, resolve that reply to `last_completed_resource`, its type, and `last_completed_author`. Do not guess a resource from any other phrasing.
+
+Save a partial capture to `pending_draft_json` until `resource` is known. A book also waits until its page is known. Page `0` is a valid unnumbered book page. An image with no stated action or priority also waits. The reply can set both, and `ok`, `default`, or `none` accepts Action Item `None` and Priority `3`. `cancel` discards the pending draft only. `reset` clears the pending draft, `last_completed_resource`, and `last_completed_author`.

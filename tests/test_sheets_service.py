@@ -145,11 +145,12 @@ def test_missing_credentials_raise_configuration_error(
 
 
 @pytest.mark.asyncio
-async def test_ensure_headers_inserts_the_seven_bookmark_columns() -> None:
+async def test_ensure_headers_inserts_the_bookmark_columns() -> None:
     assert EXPECTED_HEADERS == list(SHEET_COLUMNS)
     assert EXPECTED_HEADERS == [
         "Date",
         "Resource",
+        "Author",
         "Page/Link",
         "Snippet",
         "Core Concept",
@@ -201,6 +202,7 @@ async def test_append_entry_writes_page_or_link_action_and_priority(
             [
                 entry.date,
                 entry.resource,
+                entry.author,
                 page_or_link,
                 entry.snippet,
                 entry.core_concept,
@@ -216,11 +218,22 @@ async def test_append_entry_writes_page_or_link_action_and_priority(
 @pytest.mark.parametrize("snippet", ["- A system is a set of parts.", '=HYPERLINK("https://x")'])
 async def test_append_entry_escapes_formula_text(snippet: str) -> None:
     worksheet = _Worksheet(EXPECTED_HEADERS)
-    entry = _entry(resource="- Thinking in Systems", snippet=snippet)
+    entry = _entry(resource="- Thinking in Systems", author="=SUM(1,1)", snippet=snippet)
     await append_entry(entry, worksheet)
     row = worksheet.appended[0][0]
     assert row[1] == "'- Thinking in Systems"
-    assert row[3] == f"'{snippet}"
+    assert row[2] == "'=SUM(1,1)"
+    assert row[4] == f"'{snippet}"
+    assert row == [
+        entry.date,
+        "'- Thinking in Systems",
+        "'=SUM(1,1)",
+        entry.page_or_link,
+        f"'{snippet}",
+        entry.core_concept,
+        entry.action_item,
+        entry.priority,
+    ]
     assert worksheet.appended[0][1] == "USER_ENTERED"
 
 
@@ -231,7 +244,8 @@ async def test_append_entry_leaves_a_url_resource_unchanged() -> None:
     await append_entry(_entry(resource=url, page_or_link=url), worksheet)
     row = worksheet.appended[0][0]
     assert row[1] == url
-    assert row[2] == url
+    assert row[2] == "Unknown"
+    assert row[3] == url
 
 
 @pytest.mark.asyncio

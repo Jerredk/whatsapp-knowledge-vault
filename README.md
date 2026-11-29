@@ -1,6 +1,6 @@
 # whatsapp-notetaker
 
-[![CI](https://github.com/Jerredk/whatsapp-notetaker/actions/workflows/ci.yml/badge.svg)](https://github.com/Jerredk/whatsapp-notetaker/actions/workflows/ci.yml)
+[![CI](https://github.com/Jerredk/whatsapp-knowledge-vault/actions/workflows/ci.yml/badge.svg)](https://github.com/Jerredk/whatsapp-knowledge-vault/actions/workflows/ci.yml)
 
 Save a book highlight, a LinkedIn post, a video, or an article from WhatsApp into a Google Sheet. You send a message, a photo, or a link. The app asks for the source, and for a book page, when that capture does not already include them. It then appends one row with an action and a priority.
 
@@ -21,22 +21,25 @@ flowchart LR
 1. Meta sends a signed `POST /webhook`. The app checks `X-Hub-Signature-256`, accepts only `ALLOWED_PHONE_NUMBER`, and claims `message_id` in SQLite.
 2. The HTTP handler returns `200` before any download or model call. The note is processed on a background task.
 3. Claude reads the text or the photo. It keeps the author's wording, writes a one- or two-sentence core concept, and fills the source, page or link, action, and priority when the message contains them.
-4. Every capture names its own resource. SQLite stores `last_completed_resource` after a row is saved. A later message reuses it when you reply `same`, `same as last`, `same as before`, `previous`, or `ditto`.
-5. A missing resource, or a missing book page, is stored as a draft. The reply asks for that one field. When a previous resource exists, the resource question offers `same`. `0` is a valid page for a preface or other unnumbered section.
-6. A complete bookmark is appended to Google Sheets, the draft is cleared, and WhatsApp receives a short confirmation with the resource, page or link, action, priority, and core concept.
+4. Every capture names its own resource. SQLite stores `last_completed_resource` and `last_completed_author` after a row is saved. A later message reuses both when you reply `same`, `same as last`, `same as before`, `previous`, or `ditto`.
+5. A missing resource, a missing book author, or a missing book page is stored as a draft. The reply asks for that one field. When a previous resource exists, the resource question offers `same`. `same` copies the last resource and the last author. `0` is a valid page for a preface or other unnumbered section.
+6. A complete bookmark is appended to Google Sheets, the draft is cleared, and WhatsApp receives a short confirmation with the resource, author, page or link, action, priority, and core concept.
 
-`cancel` discards the pending bookmark and keeps the last saved resource. `reset` clears the pending bookmark and the last saved resource.
+`cancel` discards the pending bookmark and keeps the last saved resource and author. `reset` clears the pending bookmark, the last saved resource, and the last saved author.
 
 `GET /health` reports that the process is up. `GET /ready` reports that SQLite and the Sheets client are attached. Readiness does not call Google.
 
 ## Google Sheets schema
 
-The header row is `Date`, `Resource`, `Page/Link`, `Snippet`, `Core Concept`, `Action Item`, `Priority`. Startup inserts that row when the selected worksheet is empty. A different header is left in place and a warning names the expected columns and the columns found.
+The header row is `Date`, `Resource`, `Author`, `Page/Link`, `Snippet`, `Core Concept`, `Action Item`, `Priority`. Startup inserts that row when the selected worksheet is empty. A different header is left in place and a warning names the expected columns and the columns found.
+
+If a tab was created before `Author` existed, insert `Author` as column C and shift `Page/Link` and every column after it one place to the right. Or start a fresh empty tab, set `GOOGLE_WORKSHEET_NAME` to that tab, and let startup write the eight headers. The app does not insert the column or rewrite a header that is already present.
 
 | Column | Meaning |
 | --- | --- |
 | Date | When the note arrived, in `USER_TIMEZONE`, as `YYYY-MM-DD HH:mm`. A clarification keeps the original message time. |
-| Resource | Book title, or a short name such as `LinkedIn - <Author or Topic>` or `YouTube - <Title>`. |
+| Resource | Book title, or a short name such as `LinkedIn - <Topic>` or `YouTube - <Title>`. |
+| Author | Book author, LinkedIn post creator, YouTube channel, or article writer. `Unknown` when an online source has no identifiable author. |
 | Page/Link | Book page, or the URL for a LinkedIn post, video, or article. `0` is an unnumbered book page. A screenshot with no visible URL is stored as `N/A`. |
 | Snippet | The passage, with obvious typos repaired and the author's wording kept. |
 | Core Concept | One or two sentences you want to remember. |
@@ -127,15 +130,16 @@ Send these to the WhatsApp number connected to the app. Only `ALLOWED_PHONE_NUMB
 | --- | --- |
 | `Great breakdown on GTM alignment, to read later, priority 5` plus `https://www.linkedin.com/posts/...` | Saves a LinkedIn row. Page/Link is the URL, Action Item is `To read`, and Priority is `5`. |
 | `Continue watching from 14:20, action: to watch, p4` plus a YouTube link | Saves a video row. Action Item is `To watch` and Priority is `4`. |
-| `Thinking in Systems, page 42. A system is more than the sum of its parts.` | Saves that book, page `42`, and remembers the title. |
+| `Thinking in Systems, page 42. A system is more than the sum of its parts.` | Saves that book, page `42`, and author `Donella H. Meadows`, and remembers the title and author. |
+| `The Quiet Ledger, page 17. A ledger is a promise written down.` | Asks who the author is. The reply `Mira Solano` then saves the row. |
 | `Stocks and flows are the two kinds of variables.` | Asks which resource, and offers `'same'` for Thinking in Systems. |
-| `same` | Uses Thinking in Systems and asks which page. `118` then saves the second row. |
+| `same` | Uses the last resource and author, then asks which page when the page is missing. `118` then saves the second row. |
 | `42`, `page 42`, `p. 42`, or `0` | Fills the page on the open book draft. `0` is an unnumbered section. |
-| A photo of a highlighted page | Claude reads the highlight. A printed page is used when the caption does not state one. |
+| A photo of a highlighted page | Claude reads the highlight. A printed page is used when the caption does not state one. A caption such as `To read, priority 5, page 18` saves that action and priority. A photo with neither asks for both. `ok`, `default`, or `none` accepts Action Item `None` and Priority `3`. |
 | `cancel` | Discards the pending bookmark and keeps the last saved resource. |
 | `reset` | Clears the pending bookmark and the last saved resource. |
 
-A finished bookmark is confirmed with the resource, page or link, action, priority, and core concept. The same WhatsApp message id is processed once. A failed attempt releases the claim so a later delivery can run. Media downloads stop at 15 MB. Text replies are not sent again after an HTTP 5xx response.
+A finished bookmark is confirmed with the resource, author, page or link, action, priority, and core concept. The same WhatsApp message id is processed once. A failed attempt releases the claim so a later delivery can run. Media downloads stop at 15 MB. Text replies are not sent again after an HTTP 5xx response.
 
 ## Tests
 

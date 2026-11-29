@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 SHEET_COLUMNS: tuple[str, ...] = (
     "Date",
     "Resource",
+    "Author",
     "Page/Link",
     "Snippet",
     "Core Concept",
@@ -47,11 +48,13 @@ class ExtractionResult(BaseModel):
     model_config = ConfigDict(extra="ignore", strict=True)
 
     resource: str | None
+    author: str | None = None
     resource_type: ResourceType
     page_or_link: str | int | None = None
     cleaned_snippet: str
     core_concept: str
     action_item: ActionItemType = "None"
+    action_item_explicit: bool = False
     priority: int = Field(default=3, ge=1, le=5)
     use_previous_resource: bool = False
 
@@ -68,6 +71,7 @@ class SheetEntry(BaseModel):
 
     date: str
     resource: str
+    author: str = "Unknown"
     page_or_link: str | int
     snippet: str
     core_concept: str
@@ -96,13 +100,14 @@ class SheetEntry(BaseModel):
         return checked
 
     def as_row(self) -> list[str]:
-        """Return the seven cells in SHEET_COLUMNS order."""
+        """Return the eight cells in SHEET_COLUMNS order."""
         page_or_link = (
             str(self.page_or_link) if isinstance(self.page_or_link, int) else self.page_or_link
         )
         return [
             self.date,
             self.resource,
+            self.author,
             page_or_link,
             self.snippet,
             self.core_concept,

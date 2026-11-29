@@ -19,6 +19,7 @@ _SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 EXPECTED_HEADERS = [
     "Date",
     "Resource",
+    "Author",
     "Page/Link",
     "Snippet",
     "Core Concept",
@@ -60,6 +61,7 @@ async def append_entry(entry: SheetEntry, worksheet: Any | None = None) -> None:
     row = [
         entry.date,
         _literal_text(entry.resource),
+        _literal_text(entry.author),
         entry.page_or_link,
         _literal_text(entry.snippet),
         entry.core_concept,

@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS user_sessions (
     phone_number TEXT PRIMARY KEY,
     last_completed_resource TEXT,
     last_completed_resource_type TEXT,
+    last_completed_author TEXT,
     pending_draft_json TEXT,
     updated_at TEXT NOT NULL
 )
@@ -37,6 +38,7 @@ _SESSION_COLUMNS = {
     "phone_number",
     "last_completed_resource",
     "last_completed_resource_type",
+    "last_completed_author",
     "pending_draft_json",
     "updated_at",
 }
@@ -119,7 +121,7 @@ async def get_session(phone: str) -> dict[str, Any] | None:
         cursor = await connection.execute(
             """
             SELECT last_completed_resource, last_completed_resource_type,
-                   pending_draft_json, updated_at
+                   last_completed_author, pending_draft_json, updated_at
             FROM user_sessions
             WHERE phone_number = ?
             """,
@@ -128,33 +130,44 @@ async def get_session(phone: str) -> dict[str, Any] | None:
         row = await cursor.fetchone()
     if row is None:
         return None
-    resource, resource_type, draft_json, updated_at = row
+    resource, resource_type, author, draft_json, updated_at = row
     return {
         "phone_number": phone,
         "last_completed_resource": resource,
         "last_completed_resource_type": resource_type,
+        "last_completed_author": author,
         "pending_draft": _parse_draft(draft_json),
         "updated_at": updated_at,
     }
 
 
-async def set_last_completed_resource(phone: str, resource: str, resource_type: str) -> None:
-    """Remember the resource from a note that was written to Google Sheets."""
+async def set_last_completed_resource(
+    phone: str,
+    resource: str,
+    resource_type: str,
+    author: str | None = None,
+) -> None:
+    """Remember the resource and author from a note that was written to Google Sheets."""
     connection = _require_connection()
     updated_at = _now()
     async with _lock:
         await connection.execute(
             """
             INSERT INTO user_sessions (
-                phone_number, last_completed_resource, last_completed_resource_type, updated_at
+                phone_number,
+                last_completed_resource,
+                last_completed_resource_type,
+                last_completed_author,
+                updated_at
             )
-            VALUES (?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(phone_number) DO UPDATE SET
                 last_completed_resource = excluded.last_completed_resource,
                 last_completed_resource_type = excluded.last_completed_resource_type,
+                last_completed_author = excluded.last_completed_author,
                 updated_at = excluded.updated_at
             """,
-            (phone, resource, resource_type, updated_at),
+            (phone, resource, resource_type, author, updated_at),
         )
         await connection.commit()
 
@@ -194,7 +207,7 @@ async def clear_pending_draft(phone: str) -> None:
 
 
 async def reset_session(phone: str) -> None:
-    """Clear the last completed resource, its type, and the pending draft."""
+    """Clear the last completed resource, its author, and the pending draft."""
     connection = _require_connection()
     async with _lock:
         await connection.execute(
@@ -202,6 +215,7 @@ async def reset_session(phone: str) -> None:
             UPDATE user_sessions
             SET last_completed_resource = NULL,
                 last_completed_resource_type = NULL,
+                last_completed_author = NULL,
                 pending_draft_json = NULL,
                 updated_at = ?
             WHERE phone_number = ?
@@ -233,6 +247,13 @@ async def _ensure_user_sessions(connection: aiosqlite.Connection) -> None:
         return
     info = await connection.execute("PRAGMA table_info(user_sessions)")
     columns = {str(row[1]) for row in await info.fetchall()}
+    if (
+        "last_completed_author" not in columns
+        and "last_completed_resource" in columns
+        and "active_resource" not in columns
+    ):
+        await connection.execute("ALTER TABLE user_sessions ADD COLUMN last_completed_author TEXT")
+        return
     if columns == _SESSION_COLUMNS:
         return
     now = _now()

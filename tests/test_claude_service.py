@@ -115,6 +115,9 @@ def test_tool_schema_describes_action_and_priority() -> None:
         "Remember",
     ]
     assert "1 to 5" in schema["properties"]["priority"]["description"]
+    concept = schema["properties"]["core_concept"]["description"]
+    assert "Unknown" in concept
+    assert "Needs summary — bare link without text" in concept
     assert "same" in schema["properties"]["use_previous_resource"]["description"]
 
 
@@ -210,6 +213,7 @@ def test_linkedin_url_sets_link_action_and_priority() -> None:
     assert result.page_or_link == LINKEDIN_URL
     assert result.action_item == "To read"
     assert result.priority == 4
+    assert result.author == "Unknown"
     assert result.use_previous_resource is False
 
 
@@ -231,6 +235,67 @@ def test_continue_watching_marks_a_video_to_watch() -> None:
     assert result.page_or_link == VIDEO_URL
     assert result.action_item == "To watch"
     assert result.priority == 3
+    assert result.author == "Unknown"
+
+
+def test_quote_without_commentary_does_not_keep_an_unknown_concept() -> None:
+    result = finalize_extraction(
+        _tool_payload(core_concept="Unknown", cleaned_snippet=SNIPPET, page_or_link=None),
+        text=SNIPPET,
+        last_completed_resource=None,
+        last_completed_resource_type=None,
+        pending_draft=None,
+    )
+    assert result.cleaned_snippet == SNIPPET
+    assert result.core_concept.strip()
+    assert result.core_concept.casefold() not in {"unknown", "n/a", "none"}
+
+
+@pytest.mark.parametrize("reply", ["42", "same"])
+def test_clarification_reply_keeps_the_draft_concept(reply: str) -> None:
+    result = finalize_extraction(
+        _tool_payload(
+            resource=None,
+            resource_type="unknown",
+            page_or_link=None,
+            cleaned_snippet="Unknown",
+            core_concept="None",
+        ),
+        text=reply,
+        last_completed_resource=BOOK,
+        last_completed_resource_type="book",
+        last_completed_author="Donella H. Meadows",
+        pending_draft=_draft(resource=BOOK, cleaned_snippet=SNIPPET, core_concept=CONCEPT),
+    )
+    assert result.core_concept == CONCEPT
+    assert result.cleaned_snippet == SNIPPET
+
+
+def test_known_book_author_is_filled_and_an_unknown_book_stays_blank() -> None:
+    known = finalize_extraction(
+        _tool_payload(resource="Atomic Habits", page_or_link=None, author=None),
+        text="Atomic Habits",
+        last_completed_resource=None,
+        last_completed_resource_type=None,
+        pending_draft=None,
+    )
+    assert known.author == "James Clear"
+    stated = finalize_extraction(
+        _tool_payload(resource=BOOK, page_or_link=None, author=None),
+        text=f"{BOOK} by Jane Q. Reader",
+        last_completed_resource=None,
+        last_completed_resource_type=None,
+        pending_draft=None,
+    )
+    assert stated.author == "Jane Q. Reader"
+    unknown = finalize_extraction(
+        _tool_payload(resource="Workshop Notes", page_or_link=None, author=None),
+        text="Workshop Notes",
+        last_completed_resource=None,
+        last_completed_resource_type=None,
+        pending_draft=None,
+    )
+    assert unknown.author is None
 
 
 def test_same_uses_last_completed_resource_and_a_new_quote_does_not() -> None:
@@ -239,11 +304,13 @@ def test_same_uses_last_completed_resource_and_a_new_quote_does_not() -> None:
         text="same",
         last_completed_resource=BOOK,
         last_completed_resource_type="book",
+        last_completed_author="Donella H. Meadows",
         pending_draft=None,
     )
     assert same.use_previous_resource is True
     assert same.resource == BOOK
     assert same.resource_type == "book"
+    assert same.author == "Donella H. Meadows"
 
     omitted = finalize_extraction(
         _tool_payload(),

@@ -19,6 +19,7 @@ def test_sheet_columns_match_the_contract() -> None:
     assert SHEET_COLUMNS == (
         "Date",
         "Resource",
+        "Author",
         "Page/Link",
         "Snippet",
         "Core Concept",
@@ -38,6 +39,7 @@ def test_sheet_entry_accepts_page_zero() -> None:
     assert entry.as_row() == [
         "2026-01-01 00:00",
         "https://example.com/article",
+        "Unknown",
         "0",
         "A sentence worth keeping.",
         "One idea.",
@@ -114,5 +116,6 @@ def test_extraction_allows_missing_resource_and_page() -> None:
     assert result.resource is None
     assert result.page_or_link is None
     assert result.action_item == "None"
+    assert result.action_item_explicit is False
     assert result.priority == 3
     assert result.use_previous_resource is False

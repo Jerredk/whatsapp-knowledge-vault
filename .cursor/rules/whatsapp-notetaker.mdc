@@ -5,7 +5,7 @@ alwaysApply: true
 
 # WhatsApp notetaker
 
-This repository is the private GitHub project `Jerredk/whatsapp-notetaker`.
+This repository is the private GitHub project `Jerredk/whatsapp-knowledge-vault`.
 
 Before implementing webhook, session, or Sheets behavior, read and follow:
 
