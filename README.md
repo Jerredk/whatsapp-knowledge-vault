@@ -1,12 +1,12 @@
-# whatsapp-notetaker
+# WhatsApp Knowledge Vault
 
 [![CI](https://github.com/Jerredk/whatsapp-knowledge-vault/actions/workflows/ci.yml/badge.svg)](https://github.com/Jerredk/whatsapp-knowledge-vault/actions/workflows/ci.yml)
 
-Save a book highlight, a LinkedIn post, a video, or an article from WhatsApp into a Google Sheet. You send a message, a photo, or a link. The app asks for the source, and for a book page, when that capture does not already include them. It then appends one row with an action and a priority.
+Send a highlight, a photo, or a link on WhatsApp. The app saves the takeaway, the source, and the next action in a Google Sheet.
 
 Fork this repository and use your own WhatsApp number, Anthropic key, and Google Sheet. Nothing in the source is an account default. Tokens, phone numbers, and spreadsheet IDs come from the environment.
 
-## Architecture and workflow
+## Workflow
 
 ```mermaid
 flowchart LR
@@ -18,14 +18,15 @@ flowchart LR
     App --> Phone
 ```
 
-1. Meta sends a signed `POST /webhook`. The app checks `X-Hub-Signature-256`, accepts only `ALLOWED_PHONE_NUMBER`, and claims `message_id` in SQLite.
-2. The HTTP handler returns `200` before any download or model call. The note is processed on a background task.
-3. Claude reads the text or the photo. It keeps the author's wording, writes a one- or two-sentence core concept, and fills the source, page or link, action, and priority when the message contains them.
-4. Every capture names its own resource. SQLite stores `last_completed_resource` and `last_completed_author` after a row is saved. A later message reuses both when you reply `same`, `same as last`, `same as before`, `previous`, or `ditto`.
-5. A missing resource, a missing book author, or a missing book page is stored as a draft. The reply asks for that one field. When a previous resource exists, the resource question offers `same`. `same` copies the last resource and the last author. `0` is a valid page for a preface or other unnumbered section.
-6. A complete bookmark is appended to Google Sheets, the draft is cleared, and WhatsApp receives a short confirmation with the resource, author, page or link, action, priority, and core concept.
+You send the note. If it already has what a row needs, the app saves it and confirms. If something is missing, it asks for that one thing and waits.
 
-`cancel` discards the pending bookmark and keeps the last saved resource and author. `reset` clears the pending bookmark, the last saved resource, and the last saved author.
+A book needs a title, an author, and a page. `0` covers a preface or any unnumbered page. A famous title can supply the author. A post, video, or article needs a link, and the author is `Unknown` when nobody is named. Put the action and priority in the message or in a photo caption, such as `to read, p5`. A photo with neither asks once. `ok`, `default`, or `none` keeps Action Item `None` and Priority `3`.
+
+The next highlight from the same book can be just the quote. Reply `same` and the app reuses the last title and author, then asks for the page if you did not include one. `same as last`, `same as before`, `previous`, and `ditto` work the same way.
+
+`cancel` drops the note you have not finished and keeps the last title. `reset` clears that unfinished note and forgets the title too.
+
+WhatsApp gets `200` before any download or model call, so a slow save does not make Meta send the same message again. Only `ALLOWED_PHONE_NUMBER` is accepted, and each message id is saved once.
 
 `GET /health` reports that the process is up. `GET /ready` reports that SQLite and the Sheets client are attached. Readiness does not call Google.
 
@@ -128,16 +129,17 @@ Send these to the WhatsApp number connected to the app. Only `ALLOWED_PHONE_NUMB
 
 | You send | What happens |
 | --- | --- |
-| `Great breakdown on GTM alignment, to read later, priority 5` plus `https://www.linkedin.com/posts/...` | Saves a LinkedIn row. Page/Link is the URL, Action Item is `To read`, and Priority is `5`. |
-| `Continue watching from 14:20, action: to watch, p4` plus a YouTube link | Saves a video row. Action Item is `To watch` and Priority is `4`. |
-| `Thinking in Systems, page 42. A system is more than the sum of its parts.` | Saves that book, page `42`, and author `Donella H. Meadows`, and remembers the title and author. |
-| `The Quiet Ledger, page 17. A ledger is a promise written down.` | Asks who the author is. The reply `Mira Solano` then saves the row. |
-| `Stocks and flows are the two kinds of variables.` | Asks which resource, and offers `'same'` for Thinking in Systems. |
-| `same` | Uses the last resource and author, then asks which page when the page is missing. `118` then saves the second row. |
-| `42`, `page 42`, `p. 42`, or `0` | Fills the page on the open book draft. `0` is an unnumbered section. |
-| A photo of a highlighted page | Claude reads the highlight. A printed page is used when the caption does not state one. A caption such as `To read, priority 5, page 18` saves that action and priority. A photo with neither asks for both. `ok`, `default`, or `none` accepts Action Item `None` and Priority `3`. |
-| `cancel` | Discards the pending bookmark and keeps the last saved resource. |
-| `reset` | Clears the pending bookmark and the last saved resource. |
+| `Great breakdown on GTM alignment, to read later, priority 5` plus a LinkedIn URL | Saves the post. The link is the page, the action is `To read`, and the priority is `5`. |
+| `Continue watching from 14:20, action: to watch, p4` plus a YouTube link | Saves the video as `To watch`, priority `4`. |
+| `Thinking in Systems, page 42.` plus the highlight | Saves page `42` and the author, and remembers both for the next note. |
+| `The Quiet Ledger, page 17.` plus the highlight | Asks who wrote it. `Mira Solano` then saves the row. |
+| A second highlight, with no title | Asks which source, and offers `same` for the previous one. |
+| `same`, then `118` | Reuses the title and author, then saves that page. |
+| `42`, `page 42`, `p. 42`, or `0` | Fills the page. `0` is an unnumbered section. |
+| A photo, caption `To read, priority 5, page 18` | Reads the highlight and saves that action, priority, and page. |
+| A photo with no caption | Asks for the action and priority. `Remember, 4` sets both. `ok` keeps `None` and `3`. |
+| `cancel` | Drops the unfinished note and keeps the last title and author. |
+| `reset` | Drops the unfinished note and forgets the last title and author. |
 
 A finished bookmark is confirmed with the resource, author, page or link, action, priority, and core concept. The same WhatsApp message id is processed once. A failed attempt releases the claim so a later delivery can run. Media downloads stop at 15 MB. Text replies are not sent again after an HTTP 5xx response.
 
