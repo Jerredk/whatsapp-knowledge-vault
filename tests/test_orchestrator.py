@@ -327,6 +327,137 @@ async def test_reset_clears_the_book_and_the_draft(
     assert session["pending_draft"] is None
 
 
+async def test_book_command_replaces_the_active_resource_without_a_new_row(
+    whatsapp: FakeWhatsApp,
+    saved: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def extract(self: Any, **kwargs: Any) -> ExtractionResult:
+        if kwargs["text"] == "book Don Quixote":
+            raise AssertionError("a resource command must not call Claude")
+        return _note(page=9)
+
+    _patch_extract(monkeypatch, extract)
+    await process_incoming_message(_event("complete note", START, message_id="overwrite-1"))
+    await process_incoming_message(_event("book Don Quixote", START, message_id="overwrite-2"))
+
+    assert len(saved) == 1
+    assert whatsapp.sent[-1][1] == "Active resource set to 'Don Quixote'."
+    session = await get_session(PHONE, START)
+    assert session is not None
+    assert session["active_resource"] == "Don Quixote"
+    assert session["active_resource_type"] == "book"
+    assert session["pending_draft"] is None
+
+
+async def test_url_command_replaces_a_book(
+    whatsapp: FakeWhatsApp,
+    saved: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def extract(self: Any, **kwargs: Any) -> ExtractionResult:
+        return _note(page=9)
+
+    _patch_extract(monkeypatch, extract)
+    await process_incoming_message(_event("complete note", START, message_id="url-overwrite-1"))
+    await process_incoming_message(
+        _event("URL https://example.com/article", START, message_id="url-overwrite-2")
+    )
+
+    assert len(saved) == 1
+    session = await get_session(PHONE, START)
+    assert session is not None
+    assert session["active_resource"] == "https://example.com/article"
+    assert session["active_resource_type"] == "url"
+    assert whatsapp.sent[-1][1] == "Active resource set to 'https://example.com/article'."
+
+
+async def test_book_command_keeps_an_open_passage_and_asks_for_the_page(
+    whatsapp: FakeWhatsApp,
+    saved: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def extract(self: Any, **kwargs: Any) -> ExtractionResult:
+        draft = kwargs["pending_draft"]
+        if draft is None:
+            return _note(page=None, is_new_resource=True)
+        return finalize_extraction(
+            {
+                "resource": None,
+                "resource_type": "unknown",
+                "page": None,
+                "cleaned_snippet": "dropped",
+                "core_concept": "dropped",
+                "is_new_resource": False,
+            },
+            text=kwargs["text"],
+            active_resource=kwargs["active_resource"],
+            active_resource_type=kwargs["active_resource_type"],
+            pending_draft=draft,
+        )
+
+    _patch_extract(monkeypatch, extract)
+    await process_incoming_message(_event(SNIPPET, START, message_id="draft-book-1"))
+    await process_incoming_message(_event("resource Other Book", START, message_id="draft-book-2"))
+    await process_incoming_message(_event("42", START, message_id="draft-book-3"))
+
+    assert len(saved) == 1
+    assert saved[0].resource == "Other Book"
+    assert saved[0].page == 42
+    assert saved[0].snippet == SNIPPET
+    session = await get_session(PHONE, START)
+    assert session is not None
+    assert session["active_resource"] == "Other Book"
+    assert session["pending_draft"] is None
+
+
+async def test_url_command_saves_an_open_draft_at_page_zero(
+    whatsapp: FakeWhatsApp,
+    saved: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def extract(self: Any, **kwargs: Any) -> ExtractionResult:
+        return _note(page=None, is_new_resource=True)
+
+    _patch_extract(monkeypatch, extract)
+    await process_incoming_message(_event(SNIPPET, START, message_id="draft-url-1"))
+    await process_incoming_message(
+        _event("url https://example.com/note", START, message_id="draft-url-2")
+    )
+
+    assert len(saved) == 1
+    assert saved[0].resource == "https://example.com/note"
+    assert saved[0].page == 0
+    assert saved[0].snippet == SNIPPET
+    assert "Page: 0" in whatsapp.sent[-1][1]
+    session = await get_session(PHONE, START)
+    assert session is not None
+    assert session["active_resource"] == "https://example.com/note"
+    assert session["active_resource_type"] == "url"
+    assert session["pending_draft"] is None
+
+
+async def test_blank_book_command_does_not_clear_the_active_resource(
+    whatsapp: FakeWhatsApp,
+    saved: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def extract(self: Any, **kwargs: Any) -> ExtractionResult:
+        if kwargs["text"] == "book":
+            raise AssertionError("a resource command must not call Claude")
+        return _note(page=9)
+
+    _patch_extract(monkeypatch, extract)
+    await process_incoming_message(_event("complete note", START, message_id="blank-book-1"))
+    await process_incoming_message(_event("book", START, message_id="blank-book-2"))
+
+    assert len(saved) == 1
+    assert whatsapp.sent[-1][1] == ("Send book and the title, or url and an http or https link.")
+    session = await get_session(PHONE, START)
+    assert session is not None
+    assert session["active_resource"] == BOOK
+
+
 async def test_image_downloads_media_and_saves_the_highlight(
     whatsapp: FakeWhatsApp,
     saved: list[Any],

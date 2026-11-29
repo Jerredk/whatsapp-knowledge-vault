@@ -1,6 +1,7 @@
 """Turn a WhatsApp message into a sheet row, a clarification, or a session command."""
 
 import logging
+import re
 from datetime import UTC, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -32,6 +33,10 @@ _RESET_REPLY = "Active resource and pending draft cleared."
 _UNSUPPORTED_REPLY = "Only text, links, and images are supported."
 _RESOURCE_REPLY = "What book title or URL is this note from?"
 _FAILURE_REPLY = "I couldn't save that note. Please try again."
+_RESOURCE_USAGE = "Send book and the title, or url and an http or https link."
+_URL_USAGE = "Send url and a link that starts with http:// or https://."
+_RESOURCE_COMMAND = re.compile(r"^(book|url|resource)\s*(.*)$", re.IGNORECASE | re.DOTALL)
+_HTTP_URL = re.compile(r"https?://\S+", re.IGNORECASE)
 
 
 async def process_incoming_message(event: IncomingMessageEvent) -> None:
@@ -72,6 +77,10 @@ async def _handle_message(event: IncomingMessageEvent) -> None:
         await reset_active_resource(phone)
         await touch_session_activity(phone, moment)
         await _send(phone, _RESET_REPLY)
+        return
+    override = _resource_override(event)
+    if override is not None:
+        await _overwrite_resource(phone, moment, override)
         return
     if event.message_type == "unsupported":
         await _send(phone, _UNSUPPORTED_REPLY)
@@ -189,6 +198,76 @@ def _sheet_date(moment: datetime, draft: dict[str, Any] | None) -> str:
 
 def _page_reply(resource: str) -> str:
     return f"Which page of '{resource}' is this from? (Reply 0 if unnumbered)"
+
+
+async def _overwrite_resource(
+    phone: str,
+    moment: datetime,
+    override: tuple[str, str] | str,
+) -> None:
+    """Replace the active book or URL. An open draft keeps its passage."""
+    if isinstance(override, str):
+        await touch_session_activity(phone, moment)
+        await _send(phone, override)
+        return
+    resource_type, resource = override
+    session = await get_session(phone, moment)
+    draft = session["pending_draft"] if session else None
+    snippet = draft.get("snippet") if isinstance(draft, dict) else None
+    concept = draft.get("core_concept") if isinstance(draft, dict) else None
+    has_passage = isinstance(snippet, str) and snippet.strip() and isinstance(concept, str)
+    if not has_passage or not isinstance(draft, dict):
+        await update_active_resource(phone, resource, resource_type, moment)
+        await _send(phone, f"Active resource set to '{resource}'.")
+        return
+    if resource_type == "url":
+        entry = SheetEntry(
+            date=_sheet_date(moment, draft),
+            resource=resource,
+            page=0,
+            snippet=snippet,
+            core_concept=concept,
+        )
+        await append_sheet_entry(entry)
+        await update_active_resource(phone, resource, "url", moment)
+        await clear_pending_draft(phone)
+        await _send(
+            phone,
+            f"Saved.\nResource: {resource}\nPage: 0\nCore concept: {concept}",
+        )
+        return
+    updated = {
+        "date": _sheet_date(moment, draft),
+        "resource": resource,
+        "resource_type": "book",
+        "page": None,
+        "snippet": snippet,
+        "core_concept": concept,
+    }
+    await save_pending_draft(phone, updated)
+    await update_active_resource(phone, resource, "book", moment)
+    await _send(phone, _page_reply(resource))
+
+
+def _resource_override(event: IncomingMessageEvent) -> tuple[str, str] | str | None:
+    """Read a book, url, or resource command. A string result is a usage reply."""
+    if event.message_type != "text" or not isinstance(event.text_body, str):
+        return None
+    match = _RESOURCE_COMMAND.fullmatch(event.text_body.strip())
+    if match is None:
+        return None
+    keyword = match.group(1).casefold()
+    value = match.group(2).strip()
+    if value == "":
+        return _URL_USAGE if keyword == "url" else _RESOURCE_USAGE
+    if keyword == "book":
+        return ("book", value)
+    if keyword == "url" or _HTTP_URL.search(value):
+        url = _HTTP_URL.search(value)
+        if url is None:
+            return _URL_USAGE
+        return ("url", url.group(0))
+    return ("book", value)
 
 
 def _command_text(event: IncomingMessageEvent) -> str | None:

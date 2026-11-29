@@ -21,11 +21,11 @@ flowchart LR
 1. Meta sends a signed `POST /webhook`. The app checks `X-Hub-Signature-256`, accepts only `ALLOWED_PHONE_NUMBER`, and claims `message_id` in SQLite.
 2. The HTTP handler returns `200` before any download or model call. The note is processed on a background task.
 3. Claude reads the text or the photo. It keeps the author's wording, writes a one- or two-sentence core concept, and fills the book, URL, and page when it can.
-4. SQLite remembers the active book or URL for `SESSION_TTL_HOURS` (default 8). A later note inherits that resource until you name a new one, the window expires, or you send `reset`.
+4. SQLite remembers the active book or URL for `SESSION_TTL_HOURS` (default 8). A later note inherits that resource until you replace it, the window expires, or you send `reset`.
 5. A missing book or a missing book page is stored as a draft. The reply asks for that one field. `0` is a valid page for a preface or other unnumbered section.
 6. A complete note is appended to Google Sheets, the draft is cleared, and WhatsApp receives a short confirmation.
 
-`cancel` drops the draft and keeps the active book or URL. `reset` clears both.
+`book <title>`, `url <link>`, and `resource <title or link>` replace the active book or URL. An open draft keeps its passage. A replacement book asks for the page again. A replacement URL saves that draft at page `0`. `cancel` drops the draft and keeps the active book or URL. `reset` clears both.
 
 `GET /health` reports that the process is up. `GET /ready` reports that SQLite and the Sheets client are attached. Readiness does not call Google.
 
@@ -128,6 +128,8 @@ Send these to the WhatsApp number connected to the app. Only `ALLOWED_PHONE_NUMB
 | `0` | Saves an unnumbered section, such as a preface. The sheet stores page `0`. |
 | A photo of a highlighted page | Claude reads the highlight. A printed page is used unless your caption states one, such as `page 42`. |
 | `https://example.com/article` plus a note | Saves the link immediately with page `0`. |
+| `book <title>` or `resource <title>` | Replaces the active book. An open draft keeps its passage and asks for the page again. |
+| `url <link>` or `resource <link>` | Replaces the active URL. An open draft is saved at page `0`. |
 | `cancel` | Discards the pending snippet and keeps the active book or URL. |
 | `reset` | Clears the active book or URL and the pending draft. |
 
