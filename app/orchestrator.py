@@ -11,10 +11,9 @@ from app.config import get_settings, normalize_phone_number
 from app.database import (
     clear_pending_draft,
     get_session,
-    reset_active_resource,
+    reset_session,
     save_pending_draft,
-    touch_session_activity,
-    update_active_resource,
+    set_last_completed_resource,
 )
 from app.exceptions import ExternalServiceError
 from app.schemas import (
@@ -28,14 +27,26 @@ from app.whatsapp_client import WhatsAppClient
 
 logger = logging.getLogger("whatsapp_notetaker")
 
-_CANCEL_REPLY = "Pending snippet discarded."
-_RESET_REPLY = "Active resource and pending draft cleared."
+_CANCEL_REPLY = "Pending bookmark discarded."
+_RESET_REPLY = "Session reset: pending bookmark and previous resource cleared."
 _UNSUPPORTED_REPLY = "Only text, links, and images are supported."
-_RESOURCE_REPLY = "What book title or URL is this note from?"
+_NO_PREVIOUS_REPLY = (
+    "No previous resource found in this session. Please enter the book title, source name, or URL."
+)
 _FAILURE_REPLY = "I couldn't save that note. Please try again."
-_RESOURCE_USAGE = "Send book and the title, or url and an http or https link."
-_URL_USAGE = "Send url and a link that starts with http:// or https://."
-_RESOURCE_COMMAND = re.compile(r"^(book|url|resource)\s*(.*)$", re.IGNORECASE | re.DOTALL)
+_RESOURCE_TYPES = frozenset({"book", "linkedin", "video", "article", "other", "unknown"})
+_ACTION_ITEMS = frozenset({"None", "To read", "To watch", "To listen", "Remember"})
+_SAME_REPLIES = frozenset(
+    {
+        "same",
+        "same as before",
+        "same resource",
+        "same as last",
+        "same book",
+        "previous",
+        "ditto",
+    }
+)
 _HTTP_URL = re.compile(r"https?://\S+", re.IGNORECASE)
 
 
@@ -60,7 +71,7 @@ async def process_incoming_message(event: IncomingMessageEvent) -> None:
 
 
 async def append_sheet_entry(entry: SheetEntry) -> None:
-    """Append one completed note to the configured worksheet."""
+    """Append one completed bookmark to the configured worksheet."""
     await write_sheet_entry(entry)
 
 
@@ -70,20 +81,26 @@ async def _handle_message(event: IncomingMessageEvent) -> None:
     command = _command_text(event)
     if command == "cancel":
         await clear_pending_draft(phone)
-        await touch_session_activity(phone, moment)
         await _send(phone, _CANCEL_REPLY)
         return
     if command == "reset":
-        await reset_active_resource(phone)
-        await touch_session_activity(phone, moment)
+        await reset_session(phone)
         await _send(phone, _RESET_REPLY)
-        return
-    override = _resource_override(event)
-    if override is not None:
-        await _overwrite_resource(phone, moment, override)
         return
     if event.message_type == "unsupported":
         await _send(phone, _UNSUPPORTED_REPLY)
+        return
+
+    session = await get_session(phone)
+    last_resource = session["last_completed_resource"] if session else None
+    last_type = session["last_completed_resource_type"] if session else None
+    stored_draft = session["pending_draft"] if session else None
+    if (
+        event.message_type == "text"
+        and _is_same_reply(event.text_body)
+        and _resource_missing(stored_draft)
+    ):
+        await _apply_same_reply(phone, moment, stored_draft, last_resource, last_type)
         return
 
     image_bytes: bytes | None = None
@@ -95,73 +112,112 @@ async def _handle_message(event: IncomingMessageEvent) -> None:
         image_bytes, image_mime = await _whatsapp().download_media(event.media_id)
         note_text = event.caption
 
-    session = await get_session(phone, moment)
-    active_resource = session["active_resource"] if session else None
-    active_type = session["active_resource_type"] if session else None
-    stored_draft = session["pending_draft"] if session else None
     result = await ClaudeService().extract_note_data(
         text=note_text,
         image_bytes=image_bytes,
         image_mime_type=image_mime,
-        active_resource=active_resource,
-        active_resource_type=active_type,
+        last_completed_resource=last_resource,
+        last_completed_resource_type=last_type,
         pending_draft=_claude_draft(stored_draft),
     )
-    await _route_extraction(phone, moment, stored_draft, result)
+    await _route_capture(phone, moment, stored_draft, _capture_from_result(result), last_resource)
 
 
-async def _route_extraction(
+async def _apply_same_reply(
     phone: str,
     moment: datetime,
     stored_draft: dict[str, Any] | None,
-    result: ExtractionResult,
+    last_resource: str | None,
+    last_type: str | None,
+) -> None:
+    """Fill the open draft from the last saved resource without calling Claude."""
+    if not isinstance(stored_draft, dict):
+        return
+    if not isinstance(last_resource, str) or not last_resource.strip():
+        await _send(phone, _NO_PREVIOUS_REPLY)
+        return
+    resource_type = last_type if last_type in _RESOURCE_TYPES else "unknown"
+    capture = {
+        "resource": last_resource.strip(),
+        "resource_type": resource_type,
+        "page_or_link": stored_draft.get("page_or_link"),
+        "snippet": _text(stored_draft.get("snippet"), stored_draft.get("cleaned_snippet")),
+        "core_concept": _text(stored_draft.get("core_concept")),
+        "action_item": _action_item(stored_draft.get("action_item")),
+        "priority": _priority(stored_draft.get("priority")),
+    }
+    await _route_capture(phone, moment, stored_draft, capture, last_resource)
+
+
+async def _route_capture(
+    phone: str,
+    moment: datetime,
+    stored_draft: dict[str, Any] | None,
+    capture: dict[str, Any],
+    last_resource: str | None,
 ) -> None:
     date = _sheet_date(moment, stored_draft)
-    resource = result.resource.strip() if isinstance(result.resource, str) else ""
+    resource = capture["resource"].strip() if isinstance(capture["resource"], str) else ""
+    resource_type = (
+        capture["resource_type"] if capture["resource_type"] in _RESOURCE_TYPES else "unknown"
+    )
+    draft = _draft_payload(date, resource or None, resource_type, capture)
     if resource == "":
-        await save_pending_draft(phone, _draft_payload(date, None, result))
-        await touch_session_activity(phone, moment)
-        await _send(phone, _RESOURCE_REPLY)
+        await save_pending_draft(phone, draft)
+        await _send(phone, _resource_reply(last_resource))
         return
-    if result.page is None and result.resource_type != "url":
-        await save_pending_draft(phone, _draft_payload(date, resource, result))
-        await touch_session_activity(phone, moment)
-        await _send(phone, _page_reply(resource))
-        return
-
-    page = 0 if result.resource_type == "url" else result.page
-    if not isinstance(page, int):
-        await save_pending_draft(phone, _draft_payload(date, resource, result))
-        await touch_session_activity(phone, moment)
-        await _send(phone, _page_reply(resource))
-        return
+    if resource_type == "book":
+        page = _book_page(capture["page_or_link"])
+        if page is None:
+            draft["page_or_link"] = None
+            await save_pending_draft(phone, draft)
+            await _send(phone, _page_reply(resource))
+            return
+        page_or_link: str | int = page
+    else:
+        page_or_link = _online_link(capture["page_or_link"], resource)
     entry = SheetEntry(
         date=date,
         resource=resource,
-        page=page,
-        snippet=result.cleaned_snippet,
-        core_concept=result.core_concept,
+        page_or_link=page_or_link,
+        snippet=capture["snippet"],
+        core_concept=capture["core_concept"],
+        action_item=_action_item(capture["action_item"]),
+        priority=_priority(capture["priority"]),
     )
     await append_sheet_entry(entry)
-    if result.resource_type in {"book", "url"}:
-        await update_active_resource(phone, resource, result.resource_type, moment)
-    else:
-        await touch_session_activity(phone, moment)
+    await set_last_completed_resource(phone, entry.resource, resource_type)
     await clear_pending_draft(phone)
-    await _send(
-        phone,
-        f"Saved.\nResource: {resource}\nPage: {page}\nCore concept: {result.core_concept}",
-    )
+    await _send(phone, _saved_reply(entry))
 
 
-def _draft_payload(date: str, resource: str | None, result: ExtractionResult) -> dict[str, Any]:
+def _capture_from_result(result: ExtractionResult) -> dict[str, Any]:
+    return {
+        "resource": result.resource,
+        "resource_type": result.resource_type,
+        "page_or_link": result.page_or_link,
+        "snippet": result.cleaned_snippet,
+        "core_concept": result.core_concept,
+        "action_item": result.action_item,
+        "priority": result.priority,
+    }
+
+
+def _draft_payload(
+    date: str,
+    resource: str | None,
+    resource_type: str,
+    capture: dict[str, Any],
+) -> dict[str, Any]:
     return {
         "date": date,
         "resource": resource,
-        "resource_type": result.resource_type,
-        "page": result.page,
-        "snippet": result.cleaned_snippet,
-        "core_concept": result.core_concept,
+        "resource_type": resource_type,
+        "page_or_link": capture["page_or_link"],
+        "snippet": capture["snippet"],
+        "core_concept": capture["core_concept"],
+        "action_item": _action_item(capture["action_item"]),
+        "priority": _priority(capture["priority"]),
     }
 
 
@@ -169,21 +225,18 @@ def _claude_draft(draft: dict[str, Any] | None) -> dict[str, Any] | None:
     """Map the stored draft onto the keys the extractor merges."""
     if draft is None:
         return None
-    snippet = draft.get("snippet")
-    if not isinstance(snippet, str):
-        snippet = draft.get("cleaned_snippet")
-    concept = draft.get("core_concept")
     resource_type = draft.get("resource_type")
-    if resource_type not in {"book", "url", "unknown"}:
+    if resource_type not in _RESOURCE_TYPES:
         resource_type = "unknown"
     return {
         "date": draft.get("date"),
         "resource": draft.get("resource"),
         "resource_type": resource_type,
-        "page": draft.get("page"),
-        "cleaned_snippet": snippet if isinstance(snippet, str) else "",
-        "core_concept": concept if isinstance(concept, str) else "",
-        "is_new_resource": False,
+        "page_or_link": draft.get("page_or_link", draft.get("page")),
+        "cleaned_snippet": _text(draft.get("cleaned_snippet"), draft.get("snippet")),
+        "core_concept": _text(draft.get("core_concept")),
+        "action_item": _action_item(draft.get("action_item")),
+        "priority": _priority(draft.get("priority")),
     }
 
 
@@ -196,78 +249,81 @@ def _sheet_date(moment: datetime, draft: dict[str, Any] | None) -> str:
     return format_sheet_timestamp(moment, zone)
 
 
+def _resource_reply(last_resource: str | None) -> str:
+    if isinstance(last_resource, str) and last_resource.strip():
+        return (
+            "Which resource is this from? (Reply with the book/source/URL, "
+            f"or reply 'same' for '{last_resource.strip()}')"
+        )
+    return "Which resource is this from? (Reply with the book title, source name, or URL)"
+
+
 def _page_reply(resource: str) -> str:
     return f"Which page of '{resource}' is this from? (Reply 0 if unnumbered)"
 
 
-async def _overwrite_resource(
-    phone: str,
-    moment: datetime,
-    override: tuple[str, str] | str,
-) -> None:
-    """Replace the active book or URL. An open draft keeps its passage."""
-    if isinstance(override, str):
-        await touch_session_activity(phone, moment)
-        await _send(phone, override)
-        return
-    resource_type, resource = override
-    session = await get_session(phone, moment)
-    draft = session["pending_draft"] if session else None
-    snippet = draft.get("snippet") if isinstance(draft, dict) else None
-    concept = draft.get("core_concept") if isinstance(draft, dict) else None
-    has_passage = isinstance(snippet, str) and snippet.strip() and isinstance(concept, str)
-    if not has_passage or not isinstance(draft, dict):
-        await update_active_resource(phone, resource, resource_type, moment)
-        await _send(phone, f"Active resource set to '{resource}'.")
-        return
-    if resource_type == "url":
-        entry = SheetEntry(
-            date=_sheet_date(moment, draft),
-            resource=resource,
-            page=0,
-            snippet=snippet,
-            core_concept=concept,
-        )
-        await append_sheet_entry(entry)
-        await update_active_resource(phone, resource, "url", moment)
-        await clear_pending_draft(phone)
-        await _send(
-            phone,
-            f"Saved.\nResource: {resource}\nPage: 0\nCore concept: {concept}",
-        )
-        return
-    updated = {
-        "date": _sheet_date(moment, draft),
-        "resource": resource,
-        "resource_type": "book",
-        "page": None,
-        "snippet": snippet,
-        "core_concept": concept,
-    }
-    await save_pending_draft(phone, updated)
-    await update_active_resource(phone, resource, "book", moment)
-    await _send(phone, _page_reply(resource))
+def _saved_reply(entry: SheetEntry) -> str:
+    return "\n".join(
+        [
+            "Saved.",
+            f"Resource: {entry.resource}",
+            f"Page/Link: {entry.page_or_link}",
+            f"Action Item: {entry.action_item}",
+            f"Priority: {entry.priority}",
+            f"Core concept: {entry.core_concept}",
+        ]
+    )
 
 
-def _resource_override(event: IncomingMessageEvent) -> tuple[str, str] | str | None:
-    """Read a book, url, or resource command. A string result is a usage reply."""
-    if event.message_type != "text" or not isinstance(event.text_body, str):
+def _resource_missing(draft: dict[str, Any] | None) -> bool:
+    if not isinstance(draft, dict):
+        return False
+    resource = draft.get("resource")
+    return not isinstance(resource, str) or not resource.strip()
+
+
+def _is_same_reply(text: str | None) -> bool:
+    return isinstance(text, str) and text.strip().casefold() in _SAME_REPLIES
+
+
+def _book_page(value: object) -> int | None:
+    if isinstance(value, bool):
         return None
-    match = _RESOURCE_COMMAND.fullmatch(event.text_body.strip())
-    if match is None:
-        return None
-    keyword = match.group(1).casefold()
-    value = match.group(2).strip()
-    if value == "":
-        return _URL_USAGE if keyword == "url" else _RESOURCE_USAGE
-    if keyword == "book":
-        return ("book", value)
-    if keyword == "url" or _HTTP_URL.search(value):
-        url = _HTTP_URL.search(value)
-        if url is None:
-            return _URL_USAGE
-        return ("url", url.group(0))
-    return ("book", value)
+    if isinstance(value, int) and value >= 0:
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def _online_link(value: object, resource: str) -> str:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    match = _HTTP_URL.search(resource)
+    if match is not None:
+        return match.group(0).rstrip(".,);]>'\"")
+    return "N/A"
+
+
+def _action_item(value: object) -> str:
+    if isinstance(value, str) and value in _ACTION_ITEMS:
+        return value
+    return "None"
+
+
+def _priority(value: object) -> int:
+    if isinstance(value, bool):
+        return get_settings().default_priority
+    if isinstance(value, int) and 1 <= value <= 5:
+        return value
+    return get_settings().default_priority
+
+
+def _text(*values: object) -> str:
+    for value in values:
+        if isinstance(value, str):
+            return value
+    return ""
 
 
 def _command_text(event: IncomingMessageEvent) -> str | None:

@@ -13,22 +13,28 @@ from app.claude_service import (
     ClaudeService,
     build_system_prompt,
     build_user_content,
+    extraction_tool,
     finalize_extraction,
 )
 from app.exceptions import ExternalServiceError
 
 SNIPPET = "A system is more than the sum of its parts."
 CONCEPT = "Feedback loops, not single events, drive the outcome."
+BOOK = "Thinking in Systems"
+LINKEDIN_URL = "https://www.linkedin.com/posts/jane-doe-framework"
+VIDEO_URL = "https://www.youtube.com/watch?v=abc123"
 
 
 def _tool_payload(**overrides: Any) -> dict[str, Any]:
     payload: dict[str, Any] = {
-        "resource": "Thinking in Systems",
+        "resource": BOOK,
         "resource_type": "book",
-        "page": 12,
+        "page_or_link": 12,
         "cleaned_snippet": SNIPPET,
         "core_concept": CONCEPT,
-        "is_new_resource": True,
+        "action_item": "None",
+        "priority": 3,
+        "use_previous_resource": False,
     }
     payload.update(overrides)
     return payload
@@ -69,10 +75,11 @@ def _draft(**overrides: Any) -> dict[str, Any]:
     draft: dict[str, Any] = {
         "resource": None,
         "resource_type": "book",
-        "page": None,
+        "page_or_link": None,
         "cleaned_snippet": SNIPPET,
         "core_concept": CONCEPT,
-        "is_new_resource": False,
+        "action_item": "None",
+        "priority": 3,
     }
     draft.update(overrides)
     return draft
@@ -90,11 +97,25 @@ def test_image_block_is_base64_and_prompt_includes_context() -> None:
         },
     }
     assert "see page 4" in blocks[1]["text"]
-    draft = _draft()
-    prompt = build_system_prompt("Draft Book", "book", draft)
-    assert "Draft Book" in prompt
+    prompt = build_system_prompt(BOOK, "book", _draft())
+    assert "Last completed resource:" in prompt
+    assert BOOK in prompt
     assert SNIPPET in prompt
     assert "Pending draft:" in prompt
+    assert "Do not assign last completed resource unless" in prompt
+
+
+def test_tool_schema_describes_action_and_priority() -> None:
+    schema = extraction_tool()["input_schema"]
+    assert schema["properties"]["action_item"]["enum"] == [
+        "None",
+        "To read",
+        "To watch",
+        "To listen",
+        "Remember",
+    ]
+    assert "1 to 5" in schema["properties"]["priority"]["description"]
+    assert "same" in schema["properties"]["use_previous_resource"]["description"]
 
 
 @pytest.mark.asyncio
@@ -105,7 +126,7 @@ async def test_request_uses_forced_tool_and_parses_extraction() -> None:
         "highlight from page 12",
         None,
         None,
-        "Thinking in Systems",
+        BOOK,
         "book",
         None,
     )
@@ -113,75 +134,168 @@ async def test_request_uses_forced_tool_and_parses_extraction() -> None:
     assert kwargs is not None
     assert kwargs["model"] == "claude-sonnet-4-6"
     assert kwargs["tool_choice"] == {"type": "tool", "name": TOOL_NAME}
-    assert "Thinking in Systems" in kwargs["system"]
+    assert BOOK in kwargs["system"]
     assert result.cleaned_snippet == SNIPPET
-    assert result.page == 12
-    assert result.resource_type == "book"
+    assert result.page_or_link == 12
+    assert result.resource is None
+    assert result.use_previous_resource is False
 
 
 def test_caption_page_overrides_the_printed_page() -> None:
     prompt = build_system_prompt(None, None, None)
-    assert "caption or typed note wins" in prompt
-    assert "printed on the photograph only when" in prompt
+    assert "overrides a page printed on the photograph" in prompt
     result = finalize_extraction(
-        _tool_payload(page=7),
+        _tool_payload(page_or_link=7),
         text="page 42",
-        active_resource="Thinking in Systems",
-        active_resource_type="book",
+        last_completed_resource=BOOK,
+        last_completed_resource_type="book",
         pending_draft=None,
+        has_image=True,
     )
-    assert result.page == 42
+    assert result.page_or_link == 42
+    assert result.resource == BOOK
     preface = finalize_extraction(
-        _tool_payload(page=7),
+        _tool_payload(page_or_link=7),
         text="p. 0",
-        active_resource="Thinking in Systems",
-        active_resource_type="book",
+        last_completed_resource=BOOK,
+        last_completed_resource_type="book",
         pending_draft=None,
+        has_image=True,
     )
-    assert preface.page == 0
+    assert preface.page_or_link == 0
 
 
 def test_printed_page_is_kept_when_the_caption_states_none() -> None:
     result = finalize_extraction(
-        _tool_payload(page=7),
+        _tool_payload(page_or_link=7),
         text="The highlighted passage about feedback.",
-        active_resource="Thinking in Systems",
-        active_resource_type="book",
+        last_completed_resource=BOOK,
+        last_completed_resource_type="book",
         pending_draft=None,
+        has_image=True,
     )
-    assert result.page == 7
+    assert result.page_or_link == 7
+    assert result.resource == BOOK
 
 
-def test_url_page_is_zero_when_the_model_omits_it() -> None:
+def test_book_quote_without_a_page_leaves_page_or_link_empty() -> None:
     result = finalize_extraction(
-        _tool_payload(resource="https://example.com/note", resource_type="url", page=None),
-        text="https://example.com/note",
-        active_resource=None,
-        active_resource_type=None,
+        _tool_payload(page_or_link=12),
+        text=SNIPPET,
+        last_completed_resource=None,
+        last_completed_resource_type=None,
         pending_draft=None,
     )
-    assert result.page == 0
-    assert result.resource_type == "url"
-    caption = finalize_extraction(
-        _tool_payload(resource="https://example.com/note", resource_type="url", page=7),
-        text="page 42",
-        active_resource=None,
-        active_resource_type=None,
+    assert result.resource == BOOK
+    assert result.resource_type == "book"
+    assert result.page_or_link is None
+
+
+def test_linkedin_url_sets_link_action_and_priority() -> None:
+    result = finalize_extraction(
+        _tool_payload(
+            resource="LinkedIn - Jane Doe",
+            resource_type="book",
+            page_or_link=None,
+            action_item="None",
+            priority=3,
+        ),
+        text=f"Read this weekend. priority 4. {LINKEDIN_URL}",
+        last_completed_resource=BOOK,
+        last_completed_resource_type="book",
         pending_draft=None,
     )
-    assert caption.page == 0
+    assert result.resource == "LinkedIn - Jane Doe"
+    assert result.resource_type == "linkedin"
+    assert result.page_or_link == LINKEDIN_URL
+    assert result.action_item == "To read"
+    assert result.priority == 4
+    assert result.use_previous_resource is False
+
+
+def test_continue_watching_marks_a_video_to_watch() -> None:
+    result = finalize_extraction(
+        _tool_payload(
+            resource="YouTube - Feedback loops",
+            resource_type="unknown",
+            page_or_link=None,
+            action_item="None",
+        ),
+        text=f"continue watching this video {VIDEO_URL}",
+        last_completed_resource=BOOK,
+        last_completed_resource_type="book",
+        pending_draft=None,
+    )
+    assert result.resource == "YouTube - Feedback loops"
+    assert result.resource_type == "video"
+    assert result.page_or_link == VIDEO_URL
+    assert result.action_item == "To watch"
+    assert result.priority == 3
+
+
+def test_same_uses_last_completed_resource_and_a_new_quote_does_not() -> None:
+    same = finalize_extraction(
+        _tool_payload(resource=None, resource_type="unknown", page_or_link=None),
+        text="same",
+        last_completed_resource=BOOK,
+        last_completed_resource_type="book",
+        pending_draft=None,
+    )
+    assert same.use_previous_resource is True
+    assert same.resource == BOOK
+    assert same.resource_type == "book"
+
+    omitted = finalize_extraction(
+        _tool_payload(),
+        text=SNIPPET,
+        last_completed_resource=BOOK,
+        last_completed_resource_type="book",
+        pending_draft=None,
+    )
+    assert omitted.resource is None
+    assert omitted.resource_type == "unknown"
+    assert omitted.use_previous_resource is False
+
+    missing_last = finalize_extraction(
+        _tool_payload(resource="Some other title", resource_type="book"),
+        text="ditto",
+        last_completed_resource=None,
+        last_completed_resource_type=None,
+        pending_draft=None,
+    )
+    assert missing_last.use_previous_resource is True
+    assert missing_last.resource is None
+
+
+def test_online_screenshot_without_a_url_uses_not_applicable() -> None:
+    result = finalize_extraction(
+        _tool_payload(
+            resource="LinkedIn - Jane Doe",
+            resource_type="linkedin",
+            page_or_link=None,
+        ),
+        text="The post about feedback loops.",
+        last_completed_resource=None,
+        last_completed_resource_type=None,
+        pending_draft=None,
+        has_image=True,
+    )
+    assert result.page_or_link == "N/A"
+    assert result.resource == "LinkedIn - Jane Doe"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("reply", "field", "expected"),
     [
-        ("42", "page", 42),
-        ("0", "page", 0),
-        ("page 42", "page", 42),
-        ("p. 42", "page", 42),
-        ("pg 42", "page", 42),
+        ("42", "page_or_link", 42),
+        ("0", "page_or_link", 0),
+        ("page 42", "page_or_link", 42),
+        ("p. 42", "page_or_link", 42),
+        ("pg 42", "page_or_link", 42),
         ("Thinking in Systems", "resource", "Thinking in Systems"),
+        ("priority 4", "priority", 4),
+        ("To watch", "action_item", "To watch"),
     ],
 )
 async def test_clarification_keeps_snippet_and_merges_reply(
@@ -193,22 +307,28 @@ async def test_clarification_keeps_snippet_and_merges_reply(
         _tool_payload(
             resource=None,
             resource_type="unknown",
-            page=None,
+            page_or_link=None,
             cleaned_snippet="model dropped the passage",
             core_concept="model dropped the concept",
-            is_new_resource=False,
+            action_item="Remember",
+            priority=5,
         )
     )
     result = await service.extract_note_data(reply, None, None, None, None, _draft())
     assert result.cleaned_snippet == SNIPPET
     assert result.core_concept == CONCEPT
     assert getattr(result, field) == expected
-    if field == "page":
+    if field == "page_or_link":
         assert result.resource is None
-        assert result.is_new_resource is False
+        assert result.use_previous_resource is False
     if field == "resource":
         assert result.resource_type == "book"
-        assert result.is_new_resource is True
+        assert result.use_previous_resource is False
+    if field == "priority":
+        assert result.resource is None
+        assert result.action_item == "None"
+    if field == "action_item":
+        assert result.priority == 3
 
 
 @pytest.mark.asyncio

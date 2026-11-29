@@ -53,7 +53,7 @@ def _test_env(
         "GOOGLE_SERVICE_ACCOUNT_JSON_B64": encoded,
         "USER_TIMEZONE": "UTC",
         "SQLITE_DB_PATH": str(sqlite_path),
-        "SESSION_TTL_HOURS": "8",
+        "DEFAULT_PRIORITY": "3",
     }
 
 

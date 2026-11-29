@@ -31,7 +31,7 @@ _VALID_ENV = {
     "GOOGLE_SERVICE_ACCOUNT_JSON_B64": "",
     "USER_TIMEZONE": "UTC",
     "SQLITE_DB_PATH": "./data/state.db",
-    "SESSION_TTL_HOURS": "8",
+    "DEFAULT_PRIORITY": "3",
 }
 
 
@@ -129,6 +129,22 @@ def test_phone_normalization_rejects_invalid(raw: str) -> None:
 def test_timezone_accepts_iana_names() -> None:
     assert _settings(user_timezone="UTC").user_timezone == "UTC"
     assert _settings(user_timezone=" Australia/Sydney ").user_timezone == "Australia/Sydney"
+
+
+def test_default_priority_is_three() -> None:
+    assert _settings().default_priority == 3
+
+
+@pytest.mark.parametrize("priority", [1, 5])
+def test_default_priority_accepts_bounds(priority: int) -> None:
+    assert _settings(default_priority=priority).default_priority == priority
+
+
+@pytest.mark.parametrize("priority", [0, 6])
+def test_default_priority_rejects_out_of_range(priority: int) -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        _settings(default_priority=priority)
+    assert "default_priority" in str(exc_info.value)
 
 
 def test_timezone_rejects_unknown_name() -> None:

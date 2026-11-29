@@ -101,9 +101,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             )
             raise
         logger.info(
-            "startup complete timezone=%s session_ttl_hours=%s",
+            "startup complete timezone=%s default_priority=%s",
             settings.user_timezone,
-            settings.session_ttl_hours,
+            settings.default_priority,
         )
         yield
     finally:

@@ -16,14 +16,22 @@ from app.schemas import (
 
 
 def test_sheet_columns_match_the_contract() -> None:
-    assert SHEET_COLUMNS == ("Date", "Resource", "Page", "Snippet", "Core Concept")
+    assert SHEET_COLUMNS == (
+        "Date",
+        "Resource",
+        "Page/Link",
+        "Snippet",
+        "Core Concept",
+        "Action Item",
+        "Priority",
+    )
 
 
 def test_sheet_entry_accepts_page_zero() -> None:
     entry = SheetEntry(
         date="2026-01-01 00:00",
         resource="https://example.com/article",
-        page=0,
+        page_or_link=0,
         snippet="A sentence worth keeping.",
         core_concept="One idea.",
     )
@@ -33,6 +41,8 @@ def test_sheet_entry_accepts_page_zero() -> None:
         "0",
         "A sentence worth keeping.",
         "One idea.",
+        "None",
+        "3",
     ]
 
 
@@ -43,7 +53,7 @@ def test_sheet_timestamp_uses_the_configured_zone() -> None:
     entry = SheetEntry(
         date=formatted,
         resource="Example",
-        page=0,
+        page_or_link=0,
         snippet="snippet",
         core_concept="concept",
     )
@@ -61,7 +71,7 @@ def test_sheet_entry_rejects_bad_dates(raw: str) -> None:
         SheetEntry(
             date=raw,
             resource="Example",
-            page=0,
+            page_or_link=0,
             snippet="snippet",
             core_concept="concept",
         )
@@ -72,7 +82,7 @@ def test_sheet_entry_rejects_negative_page() -> None:
         SheetEntry(
             date="2026-01-01 00:00",
             resource="Example Book",
-            page=-1,
+            page_or_link=-1,
             snippet="snippet",
             core_concept="concept",
         )
@@ -97,10 +107,12 @@ def test_extraction_allows_missing_resource_and_page() -> None:
     result = ExtractionResult(
         resource=None,
         resource_type="unknown",
-        page=None,
+        page_or_link=None,
         cleaned_snippet="partial",
         core_concept="pending",
-        is_new_resource=False,
     )
     assert result.resource is None
-    assert result.page is None
+    assert result.page_or_link is None
+    assert result.action_item == "None"
+    assert result.priority == 3
+    assert result.use_previous_resource is False

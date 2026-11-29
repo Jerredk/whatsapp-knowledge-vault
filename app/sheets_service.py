@@ -1,8 +1,9 @@
-"""Append completed notes to Google Sheets without blocking the event loop."""
+"""Append completed bookmarks to Google Sheets without blocking the event loop."""
 
 import asyncio
 import logging
 from typing import Any
+from urllib.parse import urlparse
 
 import gspread
 from google.auth.exceptions import GoogleAuthError
@@ -10,12 +11,21 @@ from google.oauth2.service_account import Credentials
 
 from app.config import get_settings
 from app.exceptions import ConfigurationError, ExternalServiceError
-from app.schemas import SHEET_COLUMNS, SheetEntry
+from app.schemas import SheetEntry
 
 logger = logging.getLogger("whatsapp_notetaker")
 
 _SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
-_HEADER_ROW = list(SHEET_COLUMNS)
+EXPECTED_HEADERS = [
+    "Date",
+    "Resource",
+    "Page/Link",
+    "Snippet",
+    "Core Concept",
+    "Action Item",
+    "Priority",
+]
+_FORMULA_PREFIXES = ("=", "+", "-", "@")
 
 
 def load_service_account_credentials() -> Credentials:
@@ -35,7 +45,7 @@ def load_service_account_credentials() -> Credentials:
 
 
 async def ensure_headers(worksheet: Any | None = None) -> None:
-    """Insert the note headers on an empty sheet, or warn when row 1 differs."""
+    """Insert the bookmark headers on an empty sheet, or warn when row 1 differs."""
     try:
         if worksheet is None:
             await asyncio.to_thread(_ensure_headers_sync)
@@ -46,8 +56,16 @@ async def ensure_headers(worksheet: Any | None = None) -> None:
 
 
 async def append_entry(entry: SheetEntry, worksheet: Any | None = None) -> None:
-    """Append one note. Page stays an integer and values use USER_ENTERED."""
-    row = [entry.date, entry.resource, entry.page, entry.snippet, entry.core_concept]
+    """Append one bookmark. Pages stay integers and values use USER_ENTERED."""
+    row = [
+        entry.date,
+        _literal_text(entry.resource),
+        entry.page_or_link,
+        _literal_text(entry.snippet),
+        entry.core_concept,
+        entry.action_item,
+        entry.priority,
+    ]
     try:
         if worksheet is None:
             await asyncio.to_thread(_append_sync, row)
@@ -89,14 +107,16 @@ def _open_worksheet() -> gspread.Worksheet:
 def _verify_or_insert_headers(worksheet: Any) -> None:
     headers = worksheet.row_values(1)
     if _row_is_empty(headers):
-        worksheet.insert_row(_HEADER_ROW, index=1)
+        worksheet.insert_row(list(EXPECTED_HEADERS), index=1)
         return
-    if list(headers) != _HEADER_ROW:
+    actual = list(headers)
+    if actual != EXPECTED_HEADERS:
         logger.warning(
-            "worksheet headers are %s; expected %s. "
-            "Rows still append in Date, Resource, Page, Snippet, Core Concept order.",
-            headers,
-            _HEADER_ROW,
+            "worksheet headers do not match the bookmark columns. expected=%s actual=%s. "
+            "Update row 1 before relying on Page/Link, Action Item, and Priority. "
+            "Rows still append in the expected order.",
+            EXPECTED_HEADERS,
+            actual,
         )
 
 
@@ -106,6 +126,20 @@ def _append_row(worksheet: Any, row: list[Any]) -> None:
 
 def _row_is_empty(headers: list[Any]) -> bool:
     return not any(str(cell).strip() for cell in headers)
+
+
+def _literal_text(value: str) -> str:
+    """Keep a quote or title from being evaluated as a Sheets formula."""
+    if _is_http_url(value):
+        return value
+    if value.startswith(_FORMULA_PREFIXES):
+        return f"'{value}"
+    return value
+
+
+def _is_http_url(value: str) -> bool:
+    parsed = urlparse(value.strip())
+    return parsed.scheme.casefold() in {"http", "https"} and bool(parsed.netloc)
 
 
 def _sheets_error(exc: gspread.exceptions.APIError) -> ExternalServiceError:

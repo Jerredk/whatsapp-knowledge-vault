@@ -1,10 +1,11 @@
-"""Extract a structured note from text or a page photo with Claude."""
+"""Extract a structured bookmark from text or a screenshot with Claude."""
 
 import base64
 import json
 import logging
 import re
 from typing import Any
+from urllib.parse import urlparse
 
 from anthropic import APIError, APIStatusError, AsyncAnthropic, RateLimitError
 from pydantic import ValidationError
@@ -17,44 +18,88 @@ logger = logging.getLogger("whatsapp_notetaker")
 
 TOOL_NAME = "record_extracted_note"
 SUPPORTED_IMAGE_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/webp", "image/gif"})
+_RESOURCE_TYPES = frozenset({"book", "linkedin", "video", "article", "other", "unknown"})
+_ONLINE_TYPES = frozenset({"linkedin", "video", "article", "other"})
+_ACTION_ITEMS = frozenset({"None", "To read", "To watch", "To listen", "Remember"})
 _PAGE_REPLY = re.compile(r"\d+")
-_PAGE_PHRASE = re.compile(r"(?:page|pg|p)\.?\s*#?\s*(\d+)", re.IGNORECASE)
-_STATED_PAGE = re.compile(r"\b(?:page|pg|p)\.?\s*#?\s*(\d+)\b", re.IGNORECASE)
-_URL_REPLY = re.compile(r"https?://", re.IGNORECASE)
+_PAGE_PHRASE = re.compile(r"(?:(?:page|pg|p\.)\s*#?\s*(\d+)|p\s+#?\s*(\d+))", re.IGNORECASE)
+_STATED_PAGE = re.compile(
+    r"\b(?:(?:page|pg|p\.)\s*#?\s*(\d+)|p\s+#?\s*(\d+))\b",
+    re.IGNORECASE,
+)
+_URL = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+_SAME = re.compile(
+    r"\b(?:same(?:\s+as\s+last|\s+resource|\s+book)?|previous|ditto)\b",
+    re.IGNORECASE,
+)
+_PRIORITY_NUMBER = re.compile(r"\b(?:p\s*([1-5])|priority\s*([1-5]))\b", re.IGNORECASE)
+_PRIORITY_HIGH = re.compile(r"\b(?:urgent|must\s+read|top\s+priority)\b", re.IGNORECASE)
+_PRIORITY_LOW = re.compile(r"\blow\s+priority\b", re.IGNORECASE)
+_ACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:continue watching|watch later|to watch)\b", re.IGNORECASE), "To watch"),
+    (re.compile(r"\b(?:read this weekend|must\s+read|to read)\b", re.IGNORECASE), "To read"),
+    (re.compile(r"\b(?:podcast to listen|to listen|listen to)\b", re.IGNORECASE), "To listen"),
+    (re.compile(r"\b(?:remember this|to remember)\b", re.IGNORECASE), "Remember"),
+)
+_ACTION_LABEL = re.compile(r"\b(?:to read|to watch|to listen|remember|none)\b", re.IGNORECASE)
+_CUE_TEXT = re.compile(
+    r"\b(?:p\s*[1-5]|priority\s*[1-5]|urgent|must\s+read|top\s+priority|low\s+priority|"
+    r"continue watching|watch later|read this weekend|podcast to listen|listen to|"
+    r"remember this|to remember|to read|to watch|to listen|"
+    r"same(?:\s+as\s+last|\s+resource|\s+book)?|"
+    r"previous|ditto|none)\b",
+    re.IGNORECASE,
+)
 
 
 def build_system_prompt(
-    active_resource: str | None,
-    active_resource_type: str | None,
+    last_completed_resource: str | None,
+    last_completed_resource_type: str | None,
     pending_draft: dict[str, Any] | None,
+    default_priority: int = 3,
 ) -> str:
-    """Instructions plus the current resource and any draft waiting for a reply."""
+    """Instructions plus the last saved resource and any draft waiting for a reply."""
     draft_text = "none"
     if pending_draft is not None:
         draft_text = json.dumps(pending_draft, ensure_ascii=False, default=str)
     return "\n".join(
         [
-            "You extract one personal reading note and call record_extracted_note.",
+            "You extract one bookmark and call record_extracted_note.",
             "Fix obvious OCR artifacts and typing errors. Keep the author's phrasing,",
             "voice, and terminology. cleaned_snippet is the passage, not a paraphrase.",
-            "core_concept is one or two sentences: the insight the user wants to remember.",
-            "When the image is present, OCR it accurately. Prefer highlighted, underlined,",
+            "core_concept is one or two crisp sentences: the takeaway to remember.",
+            "When an image is present, OCR it accurately. Prefer highlighted, underlined,",
             "or bracketed passages. Otherwise use the primary coherent passage. Strip",
             "running page headers, footers, and end-of-line word hyphenation.",
-            "If the user includes a URL or explicitly names a new book or article, put it",
-            "in resource, set resource_type to url or book, and set is_new_resource true.",
-            "If no new resource is mentioned, inherit the active resource and its type and",
-            "set is_new_resource false.",
-            "A url resource always has page 0. For a book, a page stated in the",
-            "caption or typed note wins, including page 42, p. 42, and pg 42.",
-            "Use a page printed on the photograph only when that text states no page.",
-            "If neither source states a page, page is null. Page 0 is a valid page.",
-            "When a pending draft is present, the user message supplies the missing",
-            "resource and/or page. A reply that is only 42, 0, page 42, p. 42, or",
-            "pg 42 sets the page and keeps the draft resource. Keep that draft's",
-            "cleaned_snippet and core_concept. Do not replace the draft with a new quote.",
-            f"Active resource: {active_resource or 'none'}",
-            f"Active resource type: {active_resource_type or 'none'}",
+            "Do not assign last completed resource unless the user explicitly says same,",
+            "same resource, same book, same as last, previous, or ditto.",
+            "When they do, set use_previous_resource true and copy resource and",
+            "resource_type from the last completed resource. If that resource is missing,",
+            "set use_previous_resource true and resource null.",
+            "Otherwise extract resource only from this message or image. If no book title,",
+            "author, post source, or URL is identifiable, set resource null and",
+            'resource_type "unknown". Leave use_previous_resource false.',
+            "For a LinkedIn, YouTube, or article URL, set page_or_link to that exact URL.",
+            'Use resource_type "linkedin", "video", or "article". resource is a short',
+            'human name such as "LinkedIn - <Author or Topic>" or "YouTube - <Title>",',
+            "or the URL itself when no title or author is visible.",
+            'For a book, resource is the title, resource_type is "book", and page_or_link',
+            "is the integer page from the caption, typed note, or photographed page.",
+            "A page in the caption or typed note overrides a page printed on the photograph.",
+            "If no page is stated or visible, page_or_link is null. Page 0 is unnumbered.",
+            'A screenshot of a known online source with no visible URL uses page_or_link "N/A".',
+            'action_item is exactly "None", "To read", "To watch", "To listen", or "Remember".',
+            'Use "To watch" for watch later or continue watching, "To read" for a reading',
+            'plan, "To listen" for audio, and "Remember" for a framework to retain.',
+            'When no action is stated or implied, action_item is "None".',
+            "priority is an integer from 1 to 5, where 5 is highest. p5, priority 5,",
+            "urgent, must read, and top priority are 5. low priority and p1 are 1.",
+            f"When the user does not specify a priority, set priority to {default_priority}.",
+            "When a pending draft is present, merge this reply into that draft. The reply",
+            "may supply a source name, same, a page, 0, an action item, or a priority.",
+            "Keep the draft cleaned_snippet and core_concept. Do not replace them.",
+            f"Last completed resource: {last_completed_resource or 'none'}",
+            f"Last completed resource type: {last_completed_resource_type or 'none'}",
             f"Pending draft: {draft_text}",
         ]
     )
@@ -88,7 +133,7 @@ def build_user_content(
             "A page number in this text overrides a page number printed on the image."
         )
     elif image_bytes:
-        instruction = "Extract the note from the image."
+        instruction = "Extract the bookmark from the image."
     else:
         instruction = note
     blocks.append({"type": "text", "text": instruction})
@@ -96,12 +141,44 @@ def build_user_content(
 
 
 def extraction_tool() -> dict[str, Any]:
-    """Tool schema matching ExtractionResult."""
+    """Tool schema matching ExtractionResult, with the bookmark field rules."""
     schema = ExtractionResult.model_json_schema()
     schema.pop("title", None)
+    _describe(
+        schema,
+        "resource",
+        "Book title, human-readable source, or URL. Null when this message does not identify one.",
+    )
+    _describe(
+        schema,
+        "resource_type",
+        'One of "book", "linkedin", "video", "article", "other", or "unknown".',
+    )
+    _describe(
+        schema,
+        "page_or_link",
+        'Book page as an integer, the exact URL, "N/A" for an online screenshot, or null.',
+    )
+    _describe(
+        schema,
+        "cleaned_snippet",
+        "Passage with OCR and typing errors fixed, not paraphrased.",
+    )
+    _describe(schema, "core_concept", "One or two sentence takeaway.")
+    _describe(
+        schema,
+        "action_item",
+        'Exactly "None", "To read", "To watch", "To listen", or "Remember".',
+    )
+    _describe(schema, "priority", "Integer 1 to 5. 5 is highest. Use the default when unspecified.")
+    _describe(
+        schema,
+        "use_previous_resource",
+        "True only for same, same resource, same book, same as last, previous, or ditto.",
+    )
     return {
         "name": TOOL_NAME,
-        "description": "Record the extracted reading note.",
+        "description": "Record one bookmark with its source, page or link, action, and priority.",
         "input_schema": schema,
     }
 
@@ -129,23 +206,38 @@ def finalize_extraction(
     raw: dict[str, Any],
     *,
     text: str | None,
-    active_resource: str | None,
-    active_resource_type: str | None,
+    last_completed_resource: str | None,
+    last_completed_resource_type: str | None,
     pending_draft: dict[str, Any] | None,
+    has_image: bool = False,
+    default_priority: int = 3,
 ) -> ExtractionResult:
-    """Validate the tool payload and apply page, inheritance, and draft rules."""
+    """Validate the tool payload and apply source, page, action, and draft rules."""
+    priority_omitted = "priority" not in raw
     try:
         result = ExtractionResult.model_validate(_coerce_tool_input(raw))
     except ValidationError as exc:
         logger.exception("Claude extraction did not match the note schema")
         raise ExternalServiceError("Claude extraction did not match the note schema.") from exc
     if pending_draft is None:
-        result = _inherit_active_resource(result, active_resource, active_resource_type)
-        result = _apply_stated_page(text, result)
+        result = _apply_new_capture(
+            text,
+            result,
+            last_completed_resource=last_completed_resource,
+            last_completed_resource_type=last_completed_resource_type,
+            has_image=has_image,
+            priority_omitted=priority_omitted,
+            default_priority=default_priority,
+        )
     else:
-        result = _merge_clarification(text, pending_draft, result)
-    if result.resource_type == "url":
-        result = result.model_copy(update={"page": 0})
+        result = _merge_clarification(
+            text,
+            pending_draft,
+            result,
+            last_completed_resource=last_completed_resource,
+            last_completed_resource_type=last_completed_resource_type,
+            default_priority=default_priority,
+        )
     return result
 
 
@@ -157,11 +249,13 @@ class ClaudeService:
         client: AsyncAnthropic | None = None,
         model: str | None = None,
     ) -> None:
+        self._default_priority = 3
         if client is not None and model is not None:
             self._client = client
             self._model = model
             return
         settings = get_settings()
+        self._default_priority = settings.default_priority
         self._model = model or settings.claude_model
         self._client = client or AsyncAnthropic(
             api_key=settings.anthropic_api_key.get_secret_value()
@@ -172,13 +266,18 @@ class ClaudeService:
         text: str | None,
         image_bytes: bytes | None,
         image_mime_type: str | None,
-        active_resource: str | None,
-        active_resource_type: str | None,
+        last_completed_resource: str | None,
+        last_completed_resource_type: str | None,
         pending_draft: dict[str, Any] | None,
     ) -> ExtractionResult:
-        """Extract one note. Unsupported images and empty input fail before the API call."""
+        """Extract one bookmark. Unsupported images and empty input fail before the API call."""
         user_content = build_user_content(text, image_bytes, image_mime_type)
-        system = build_system_prompt(active_resource, active_resource_type, pending_draft)
+        system = build_system_prompt(
+            last_completed_resource,
+            last_completed_resource_type,
+            pending_draft,
+            self._default_priority,
+        )
         try:
             message = await self._client.messages.create(
                 model=self._model,
@@ -203,10 +302,21 @@ class ClaudeService:
         return finalize_extraction(
             raw,
             text=text,
-            active_resource=active_resource,
-            active_resource_type=active_resource_type,
+            last_completed_resource=last_completed_resource,
+            last_completed_resource_type=last_completed_resource_type,
             pending_draft=pending_draft,
+            has_image=bool(image_bytes),
+            default_priority=self._default_priority,
         )
+
+
+def _describe(schema: dict[str, Any], name: str, text: str) -> None:
+    properties = schema.get("properties")
+    if not isinstance(properties, dict):
+        return
+    prop = properties.get(name)
+    if isinstance(prop, dict):
+        prop["description"] = text
 
 
 def _require_extractable_input(
@@ -226,10 +336,257 @@ def _require_extractable_input(
 
 def _coerce_tool_input(raw: dict[str, Any]) -> dict[str, Any]:
     data = dict(raw)
-    page = data.get("page")
-    if isinstance(page, str) and page.strip().isdigit():
-        data["page"] = int(page.strip())
+    if "page_or_link" not in data and "page" in data:
+        data["page_or_link"] = data.pop("page")
+    page_or_link = data.get("page_or_link")
+    if isinstance(page_or_link, str) and page_or_link.strip().isdigit():
+        data["page_or_link"] = int(page_or_link.strip())
+    priority = data.get("priority")
+    if isinstance(priority, str) and priority.strip().isdigit():
+        data["priority"] = int(priority.strip())
+    action = data.get("action_item")
+    if isinstance(action, str):
+        canonical = _canonical_action(action)
+        if canonical is not None:
+            data["action_item"] = canonical
     return data
+
+
+def _apply_new_capture(
+    text: str | None,
+    result: ExtractionResult,
+    *,
+    last_completed_resource: str | None,
+    last_completed_resource_type: str | None,
+    has_image: bool,
+    priority_omitted: bool,
+    default_priority: int,
+) -> ExtractionResult:
+    urls = _urls(text)
+    if urls:
+        result = _apply_url(result, urls[0], last_completed_resource)
+    elif _mentions_same(text):
+        result = _apply_same(result, last_completed_resource, last_completed_resource_type)
+    else:
+        result = result.model_copy(update={"use_previous_resource": False})
+        result = _reject_copied_resource(
+            text,
+            result,
+            last_completed_resource=last_completed_resource,
+            has_image=has_image,
+        )
+    result = _apply_page_or_link(text, result, has_image=has_image, urls=urls)
+    return _apply_action_and_priority(
+        text,
+        result,
+        priority_omitted=priority_omitted,
+        default_priority=default_priority,
+    )
+
+
+def _apply_url(
+    result: ExtractionResult,
+    url: str,
+    last_completed_resource: str | None,
+) -> ExtractionResult:
+    resource = result.resource
+    if not resource or resource == last_completed_resource:
+        resource = url
+    return result.model_copy(
+        update={
+            "resource": resource,
+            "resource_type": _resource_type_for_url(url),
+            "page_or_link": url,
+            "use_previous_resource": False,
+        }
+    )
+
+
+def _apply_same(
+    result: ExtractionResult,
+    last_completed_resource: str | None,
+    last_completed_resource_type: str | None,
+) -> ExtractionResult:
+    if not last_completed_resource:
+        return result.model_copy(
+            update={
+                "resource": None,
+                "resource_type": "unknown",
+                "use_previous_resource": True,
+            }
+        )
+    resource_type = (
+        last_completed_resource_type
+        if last_completed_resource_type in _RESOURCE_TYPES
+        else "unknown"
+    )
+    return result.model_copy(
+        update={
+            "resource": last_completed_resource,
+            "resource_type": resource_type,
+            "use_previous_resource": True,
+        }
+    )
+
+
+def _reject_copied_resource(
+    text: str | None,
+    result: ExtractionResult,
+    *,
+    last_completed_resource: str | None,
+    has_image: bool,
+) -> ExtractionResult:
+    """Drop a text-only copy of the previous source when this message never names it."""
+    if has_image or not last_completed_resource or result.resource != last_completed_resource:
+        return result
+    if last_completed_resource.casefold() in (text or "").casefold():
+        return result
+    return result.model_copy(
+        update={"resource": None, "resource_type": "unknown", "page_or_link": None}
+    )
+
+
+def _apply_page_or_link(
+    text: str | None,
+    result: ExtractionResult,
+    *,
+    has_image: bool,
+    urls: list[str],
+) -> ExtractionResult:
+    if urls:
+        return result
+    stated = _stated_page(text)
+    if stated is not None and result.resource_type in {"book", "unknown"}:
+        return result.model_copy(update={"page_or_link": stated})
+    if result.resource_type == "book":
+        if has_image and isinstance(result.page_or_link, int):
+            return result
+        if not has_image:
+            return result.model_copy(update={"page_or_link": None})
+        return result
+    if result.resource and result.resource_type in _ONLINE_TYPES and result.page_or_link is None:
+        return result.model_copy(update={"page_or_link": "N/A"})
+    return result
+
+
+def _apply_action_and_priority(
+    text: str | None,
+    result: ExtractionResult,
+    *,
+    priority_omitted: bool,
+    default_priority: int,
+) -> ExtractionResult:
+    updates: dict[str, Any] = {}
+    action = _action_from_text(text)
+    if action is not None:
+        updates["action_item"] = action
+    priority = _priority_from_text(text)
+    if priority is not None:
+        updates["priority"] = priority
+    elif priority_omitted:
+        updates["priority"] = default_priority
+    if not updates:
+        return result
+    return result.model_copy(update=updates)
+
+
+def _merge_clarification(
+    text: str | None,
+    pending_draft: dict[str, Any],
+    result: ExtractionResult,
+    *,
+    last_completed_resource: str | None,
+    last_completed_resource_type: str | None,
+    default_priority: int,
+) -> ExtractionResult:
+    """Keep the draft passage and fill whatever this reply supplies."""
+    updates: dict[str, Any] = {}
+    snippet = _draft_text(pending_draft, "cleaned_snippet", "snippet")
+    concept = _draft_text(pending_draft, "core_concept")
+    if snippet is not None:
+        updates["cleaned_snippet"] = snippet
+    if concept is not None:
+        updates["core_concept"] = concept
+    reply = text.strip() if isinstance(text, str) else ""
+    page = _clarification_page(reply)
+    urls = _urls(reply)
+    if urls:
+        updates["resource"] = result.resource or urls[0]
+        updates["resource_type"] = _resource_type_for_url(urls[0])
+        updates["page_or_link"] = urls[0]
+        updates["use_previous_resource"] = False
+    elif _mentions_same(reply):
+        filled = _apply_same(result, last_completed_resource, last_completed_resource_type)
+        updates["resource"] = filled.resource
+        updates["resource_type"] = filled.resource_type
+        updates["use_previous_resource"] = True
+        _keep_draft_page(pending_draft, updates)
+    elif page is not None:
+        updates["page_or_link"] = page
+        updates["use_previous_resource"] = False
+        _keep_draft_resource(pending_draft, result, updates)
+    elif reply and not _reply_is_only_cue(reply):
+        updates["resource"] = reply
+        updates["resource_type"] = "book"
+        updates["use_previous_resource"] = False
+        _keep_draft_page(pending_draft, updates)
+    else:
+        updates["use_previous_resource"] = False
+        _keep_draft_resource(pending_draft, result, updates)
+        _keep_draft_page(pending_draft, updates)
+    _keep_draft_meta(pending_draft, reply, updates, default_priority)
+    return result.model_copy(update=updates)
+
+
+def _keep_draft_resource(
+    pending_draft: dict[str, Any],
+    result: ExtractionResult,
+    updates: dict[str, Any],
+) -> None:
+    resource = pending_draft.get("resource")
+    if result.resource is None and isinstance(resource, str):
+        updates["resource"] = resource
+    resource_type = pending_draft.get("resource_type")
+    if result.resource_type == "unknown" and resource_type in _RESOURCE_TYPES:
+        updates["resource_type"] = resource_type
+
+
+def _keep_draft_page(pending_draft: dict[str, Any], updates: dict[str, Any]) -> None:
+    if "page_or_link" in updates:
+        return
+    page_or_link = pending_draft.get("page_or_link", pending_draft.get("page"))
+    if isinstance(page_or_link, bool):
+        return
+    if isinstance(page_or_link, int) and page_or_link >= 0:
+        updates["page_or_link"] = page_or_link
+    elif isinstance(page_or_link, str) and page_or_link.strip():
+        updates["page_or_link"] = page_or_link.strip()
+
+
+def _keep_draft_meta(
+    pending_draft: dict[str, Any],
+    reply: str,
+    updates: dict[str, Any],
+    default_priority: int,
+) -> None:
+    action = _action_from_text(reply)
+    if action is None:
+        draft_action = pending_draft.get("action_item")
+        action = draft_action if draft_action in _ACTION_ITEMS else "None"
+    updates["action_item"] = action
+    priority = _priority_from_text(reply)
+    if priority is None:
+        draft_priority = pending_draft.get("priority")
+        priority = draft_priority if isinstance(draft_priority, int) else default_priority
+    updates["priority"] = priority
+
+
+def _draft_text(pending_draft: dict[str, Any], *keys: str) -> str | None:
+    for key in keys:
+        value = pending_draft.get(key)
+        if isinstance(value, str):
+            return value
+    return None
 
 
 def _clarification_page(reply: str) -> int | None:
@@ -241,7 +598,7 @@ def _clarification_page(reply: str) -> int | None:
     match = _PAGE_PHRASE.fullmatch(reply)
     if match is None:
         return None
-    return int(match.group(1))
+    return _matched_int(match)
 
 
 def _stated_page(text: str | None) -> int | None:
@@ -256,77 +613,77 @@ def _stated_page(text: str | None) -> int | None:
     match = _STATED_PAGE.search(stripped)
     if match is None:
         return None
-    return int(match.group(1))
+    return _matched_int(match)
 
 
-def _apply_stated_page(text: str | None, result: ExtractionResult) -> ExtractionResult:
-    """Let a caption or typed page replace the page printed on a photo."""
-    page = _stated_page(text)
-    if page is None:
-        return result
-    return result.model_copy(update={"page": page})
+def _matched_int(match: re.Match[str]) -> int:
+    raw = next(group for group in match.groups() if group is not None)
+    return int(raw)
 
 
-def _inherit_active_resource(
-    result: ExtractionResult,
-    active_resource: str | None,
-    active_resource_type: str | None,
-) -> ExtractionResult:
-    if result.is_new_resource or not active_resource:
-        return result
-    updates: dict[str, Any] = {}
-    if result.resource is None:
-        updates["resource"] = active_resource
-    if result.resource_type == "unknown" and active_resource_type in {"book", "url", "unknown"}:
-        updates["resource_type"] = active_resource_type
-    if not updates:
-        return result
-    return result.model_copy(update=updates)
+def _mentions_same(text: str | None) -> bool:
+    return isinstance(text, str) and _SAME.search(text) is not None
 
 
-def _merge_clarification(
-    text: str | None,
-    pending_draft: dict[str, Any],
-    result: ExtractionResult,
-) -> ExtractionResult:
-    """Keep the draft passage and fill resource or page from a short reply."""
-    updates: dict[str, Any] = {}
-    snippet = pending_draft.get("cleaned_snippet")
-    concept = pending_draft.get("core_concept")
-    if isinstance(snippet, str):
-        updates["cleaned_snippet"] = snippet
-    if isinstance(concept, str):
-        updates["core_concept"] = concept
-    reply = text.strip() if isinstance(text, str) else ""
-    page = _clarification_page(reply)
-    if page is not None:
-        updates["page"] = page
-        updates["is_new_resource"] = False
-        _keep_draft_resource(pending_draft, result, updates)
-    elif reply and _URL_REPLY.search(reply):
-        updates["resource"] = reply
-        updates["resource_type"] = "url"
-        updates["page"] = 0
-        updates["is_new_resource"] = True
-    elif reply:
-        updates["resource"] = reply
-        updates["resource_type"] = "book"
-        updates["is_new_resource"] = True
-        if result.page is None and isinstance(pending_draft.get("page"), int):
-            updates["page"] = pending_draft["page"]
-    else:
-        _keep_draft_resource(pending_draft, result, updates)
-    return result.model_copy(update=updates)
+def _urls(text: str | None) -> list[str]:
+    if not isinstance(text, str):
+        return []
+    return [_clean_url(match) for match in _URL.findall(text)]
 
 
-def _keep_draft_resource(
-    pending_draft: dict[str, Any],
-    result: ExtractionResult,
-    updates: dict[str, Any],
-) -> None:
-    resource = pending_draft.get("resource")
-    if result.resource is None and isinstance(resource, str):
-        updates["resource"] = resource
-    resource_type = pending_draft.get("resource_type")
-    if result.resource_type == "unknown" and resource_type in {"book", "url", "unknown"}:
-        updates["resource_type"] = resource_type
+def _clean_url(value: str) -> str:
+    return value.rstrip(".,);]>\"'")
+
+
+def _resource_type_for_url(url: str) -> str:
+    host = (urlparse(url).hostname or "").lower()
+    if _host_is(host, ("linkedin.com", "lnkd.in")):
+        return "linkedin"
+    if _host_is(host, ("youtube.com", "youtu.be", "vimeo.com")):
+        return "video"
+    return "article"
+
+
+def _host_is(host: str, names: tuple[str, ...]) -> bool:
+    return any(host == name or host.endswith(f".{name}") for name in names)
+
+
+def _priority_from_text(text: str | None) -> int | None:
+    if not isinstance(text, str) or not text.strip():
+        return None
+    if _PRIORITY_HIGH.search(text):
+        return 5
+    if _PRIORITY_LOW.search(text):
+        return 1
+    match = _PRIORITY_NUMBER.search(text)
+    if match is None:
+        return None
+    return _matched_int(match)
+
+
+def _action_from_text(text: str | None) -> str | None:
+    if not isinstance(text, str) or not text.strip():
+        return None
+    stripped = text.strip()
+    canonical = _canonical_action(stripped)
+    if canonical is not None and _ACTION_LABEL.fullmatch(stripped):
+        return canonical
+    for pattern, action in _ACTION_PATTERNS:
+        if pattern.search(text):
+            return action
+    return None
+
+
+def _canonical_action(value: str) -> str | None:
+    return {
+        "none": "None",
+        "to read": "To read",
+        "to watch": "To watch",
+        "to listen": "To listen",
+        "remember": "Remember",
+    }.get(value.strip().casefold())
+
+
+def _reply_is_only_cue(reply: str) -> bool:
+    leftover = _CUE_TEXT.sub(" ", reply)
+    return not leftover.strip(" .,!?:;\"'")

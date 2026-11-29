@@ -2,6 +2,7 @@
 
 import base64
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +13,12 @@ from gspread.exceptions import APIError
 from app.config import clear_settings_cache
 from app.exceptions import ConfigurationError, ExternalServiceError
 from app.schemas import SHEET_COLUMNS, SheetEntry
-from app.sheets_service import append_entry, ensure_headers, load_service_account_credentials
+from app.sheets_service import (
+    EXPECTED_HEADERS,
+    append_entry,
+    ensure_headers,
+    load_service_account_credentials,
+)
 
 _SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 _ENV = {
@@ -79,14 +85,18 @@ class _FailingWorksheet:
         raise APIError(response)
 
 
-def _entry() -> SheetEntry:
-    return SheetEntry(
-        date="2026-01-01 12:00",
-        resource="Thinking in Systems",
-        page=0,
-        snippet="A system is more than the sum of its parts.",
-        core_concept="Feedback loops drive the outcome.",
-    )
+def _entry(**overrides: Any) -> SheetEntry:
+    payload: dict[str, Any] = {
+        "date": "2026-01-01 12:00",
+        "resource": "Thinking in Systems",
+        "page_or_link": 0,
+        "snippet": "A system is more than the sum of its parts.",
+        "core_concept": "Feedback loops drive the outcome.",
+        "action_item": "None",
+        "priority": 3,
+    }
+    payload.update(overrides)
+    return SheetEntry.model_validate(payload)
 
 
 def test_credentials_load_from_base64(
@@ -135,33 +145,93 @@ def test_missing_credentials_raise_configuration_error(
 
 
 @pytest.mark.asyncio
-async def test_ensure_headers_inserts_once_on_an_empty_sheet() -> None:
+async def test_ensure_headers_inserts_the_seven_bookmark_columns() -> None:
+    assert EXPECTED_HEADERS == list(SHEET_COLUMNS)
+    assert EXPECTED_HEADERS == [
+        "Date",
+        "Resource",
+        "Page/Link",
+        "Snippet",
+        "Core Concept",
+        "Action Item",
+        "Priority",
+    ]
     worksheet = _Worksheet()
     await ensure_headers(worksheet)
-    assert worksheet.inserted == [list(SHEET_COLUMNS)]
+    assert worksheet.inserted == [EXPECTED_HEADERS]
     await ensure_headers(worksheet)
-    assert worksheet.inserted == [list(SHEET_COLUMNS)]
+    assert worksheet.inserted == [EXPECTED_HEADERS]
 
 
 @pytest.mark.asyncio
-async def test_ensure_headers_leaves_an_existing_header_row() -> None:
-    worksheet = _Worksheet(["Date", "Resource", "Page", "Snippet", "Core Concept"])
-    await ensure_headers(worksheet)
+async def test_ensure_headers_warns_when_an_older_row_does_not_match(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    actual = ["Date", "Resource", "Page", "Snippet", "Core Concept"]
+    worksheet = _Worksheet(actual)
+    with caplog.at_level(logging.WARNING, logger="whatsapp_notetaker"):
+        await ensure_headers(worksheet)
     assert worksheet.inserted == []
+    assert "expected=" in caplog.text
+    assert "Page/Link" in caplog.text
+    assert "Action Item" in caplog.text
+    assert "Priority" in caplog.text
+    assert str(actual) in caplog.text
 
 
 @pytest.mark.asyncio
-async def test_append_entry_uses_column_order_and_user_entered() -> None:
-    worksheet = _Worksheet(list(SHEET_COLUMNS))
-    entry = _entry()
+@pytest.mark.parametrize(
+    ("page_or_link", "action_item", "priority"),
+    [
+        (42, "To read", 4),
+        (0, "None", 3),
+        ("https://www.linkedin.com/posts/jane-doe-framework", "To watch", 5),
+    ],
+)
+async def test_append_entry_writes_page_or_link_action_and_priority(
+    page_or_link: str | int,
+    action_item: str,
+    priority: int,
+) -> None:
+    worksheet = _Worksheet(EXPECTED_HEADERS)
+    entry = _entry(page_or_link=page_or_link, action_item=action_item, priority=priority)
     await append_entry(entry, worksheet)
     assert worksheet.appended == [
         (
-            [entry.date, entry.resource, entry.page, entry.snippet, entry.core_concept],
+            [
+                entry.date,
+                entry.resource,
+                page_or_link,
+                entry.snippet,
+                entry.core_concept,
+                action_item,
+                priority,
+            ],
             "USER_ENTERED",
         )
     ]
-    assert worksheet.appended[0][0][2] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("snippet", ["- A system is a set of parts.", '=HYPERLINK("https://x")'])
+async def test_append_entry_escapes_formula_text(snippet: str) -> None:
+    worksheet = _Worksheet(EXPECTED_HEADERS)
+    entry = _entry(resource="- Thinking in Systems", snippet=snippet)
+    await append_entry(entry, worksheet)
+    row = worksheet.appended[0][0]
+    assert row[1] == "'- Thinking in Systems"
+    assert row[3] == f"'{snippet}"
+    assert worksheet.appended[0][1] == "USER_ENTERED"
+
+
+@pytest.mark.asyncio
+async def test_append_entry_leaves_a_url_resource_unchanged() -> None:
+    worksheet = _Worksheet(EXPECTED_HEADERS)
+    url = "https://www.linkedin.com/posts/jane-doe-framework"
+    await append_entry(_entry(resource=url, page_or_link=url), worksheet)
+    row = worksheet.appended[0][0]
+    assert row[1] == url
+    assert row[2] == url
 
 
 @pytest.mark.asyncio

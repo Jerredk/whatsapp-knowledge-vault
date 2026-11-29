@@ -6,8 +6,18 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-SHEET_COLUMNS: tuple[str, ...] = ("Date", "Resource", "Page", "Snippet", "Core Concept")
+SHEET_COLUMNS: tuple[str, ...] = (
+    "Date",
+    "Resource",
+    "Page/Link",
+    "Snippet",
+    "Core Concept",
+    "Action Item",
+    "Priority",
+)
 SHEET_DATETIME_FORMAT = "%Y-%m-%d %H:%M"
+ResourceType = Literal["book", "linkedin", "video", "article", "other", "unknown"]
+ActionItemType = Literal["None", "To read", "To watch", "To listen", "Remember"]
 
 
 def format_sheet_timestamp(moment: datetime, zone: ZoneInfo) -> str:
@@ -32,28 +42,37 @@ class IncomingMessageEvent(BaseModel):
 
 
 class ExtractionResult(BaseModel):
-    """Structured note extracted from a message. Missing resource or page stays null."""
+    """One capture. Resource stays null until the message or a clarification supplies it."""
 
     model_config = ConfigDict(extra="ignore", strict=True)
 
     resource: str | None
-    resource_type: Literal["book", "url", "unknown"]
-    page: int | None = Field(default=None, ge=0)
+    resource_type: ResourceType
+    page_or_link: str | int | None = None
     cleaned_snippet: str
     core_concept: str
-    is_new_resource: bool
+    action_item: ActionItemType = "None"
+    priority: int = Field(default=3, ge=1, le=5)
+    use_previous_resource: bool = False
+
+    @field_validator("page_or_link")
+    @classmethod
+    def page_or_link_is_url_or_page(cls, value: object) -> str | int | None:
+        return _validate_page_or_link(value, allow_missing=True)
 
 
 class SheetEntry(BaseModel):
-    """One row in Date, Resource, Page, Snippet, Core Concept order. Page 0 is valid."""
+    """One row in SHEET_COLUMNS order. Book page 0 is a valid Page/Link."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
     date: str
     resource: str
-    page: int = Field(ge=0)
+    page_or_link: str | int
     snippet: str
     core_concept: str
+    action_item: ActionItemType = "None"
+    priority: int = Field(default=3, ge=1, le=5)
 
     @field_validator("date")
     @classmethod
@@ -68,6 +87,43 @@ class SheetEntry(BaseModel):
             raise ValueError("date must be YYYY-MM-DD HH:mm, for example 2026-01-01 09:30.")
         return value
 
+    @field_validator("page_or_link")
+    @classmethod
+    def page_or_link_is_present(cls, value: object) -> str | int:
+        checked = _validate_page_or_link(value, allow_missing=False)
+        if checked is None:
+            raise ValueError("page_or_link is required on a saved row.")
+        return checked
+
     def as_row(self) -> list[str]:
-        """Return the five cells in SHEET_COLUMNS order."""
-        return [self.date, self.resource, str(self.page), self.snippet, self.core_concept]
+        """Return the seven cells in SHEET_COLUMNS order."""
+        page_or_link = (
+            str(self.page_or_link) if isinstance(self.page_or_link, int) else self.page_or_link
+        )
+        return [
+            self.date,
+            self.resource,
+            page_or_link,
+            self.snippet,
+            self.core_concept,
+            self.action_item,
+            str(self.priority),
+        ]
+
+
+def _validate_page_or_link(value: object, *, allow_missing: bool) -> str | int | None:
+    """Accept a book page, a URL, or a missing page while a book is still being clarified."""
+    if value is None:
+        if allow_missing:
+            return None
+        raise ValueError("page_or_link is required on a saved row.")
+    if isinstance(value, bool) or not isinstance(value, int | str):
+        raise ValueError("page_or_link must be a page number or a URL.")
+    if isinstance(value, int):
+        if value < 0:
+            raise ValueError("A book page must be 0 or greater.")
+        return value
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError("page_or_link cannot be blank.")
+    return stripped

@@ -93,7 +93,7 @@ class Settings(BaseSettings):
     google_service_account_json_b64: SecretStr | None = None
     user_timezone: str = "UTC"
     sqlite_db_path: str = "./data/state.db"
-    session_ttl_hours: int = Field(default=8, ge=1)
+    default_priority: int = Field(default=3, ge=1, le=5)
 
     @field_serializer(*_SECRET_FIELDS)
     def hide_secrets(self, value: SecretStr | None) -> str | None:
