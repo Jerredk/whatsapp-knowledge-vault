@@ -8,23 +8,34 @@ Fork this repository and use your own WhatsApp number, Anthropic key, and Google
 
 ## Workflow
 
+A message is a command, a reply to an open draft, or a new note. `cancel`, `reset`, and `same` are handled before Claude runs.
+
 ```mermaid
-flowchart LR
-    Phone[WhatsApp] --> Meta[Meta webhook]
-    Meta --> App[FastAPI]
-    App --> SQLite[(SQLite)]
-    App --> Claude[Claude]
-    App --> Sheet[Google Sheet]
-    App --> Phone
+flowchart TD
+    incoming[Text, link, or photo] --> kind{What arrived?}
+    kind -->|cancel| discard[Drop the unfinished note and keep the last source]
+    kind -->|reset| clear[Drop the note and forget the last source]
+    kind -->|voice, sticker, or other media| refuse[Only text, links, and photos are supported]
+    kind -->|same, and the source is still missing| reuse[Copy the last saved title, type, and author]
+    kind -->|a note| extract[Claude reads the text or the photo]
+    extract --> missing{What is still missing?}
+    reuse --> missing
+    missing -->|no source| askSource[Ask for the book, source, or URL]
+    missing -->|book without an author| askAuthor[Ask who wrote it]
+    missing -->|book without a page| askPage[Ask for the page]
+    missing -->|photo with no action stated| askAction[Ask for the action and priority]
+    askSource --> hold[Save the draft and wait]
+    askAuthor --> hold
+    askPage --> hold
+    askAction --> hold
+    missing -->|nothing required| save[Append the row and confirm]
 ```
 
-You send the note. If it already has what a row needs, the app saves it and confirms. If something is missing, it asks for that one thing and waits.
+A new highlight does not keep the previous book. When the message has no title or URL, the app asks which source it came from and offers `same` if one was saved before. `same`, `same as last`, `same as before`, `same book`, `same resource`, `previous`, and `ditto` copy that title, type, and author, and they do not call Claude. A page included in that reply is kept. If the page is still missing, the next question asks for it.
 
-A book needs a title, an author, and a page. `0` covers a preface or any unnumbered page. A famous title can supply the author. A post, video, or article needs a link, and the author is `Unknown` when nobody is named. Put the action and priority in the message or in a photo caption, such as `to read, p5`. A photo with neither asks once. `ok`, `default`, or `none` keeps Action Item `None` and Priority `3`.
+A book is saved only when it has a title, an author, and a page. A famous title can fill the author. `0` is an unnumbered page. A post, video, or article stores the URL when one is present, and `N/A` when a screenshot has none. Its author is `Unknown` when nobody is named.
 
-The next highlight from the same book can be just the quote. Reply `same` and the app reuses the last title and author, then asks for the page if you did not include one. `same as last`, `same as before`, `previous`, and `ditto` work the same way.
-
-`cancel` drops the note you have not finished and keeps the last title. `reset` clears that unfinished note and forgets the title too.
+A text note can leave the action and priority unstated. They stay `None` and `3`. A photo cannot. The caption can set them, as in `to read, p5`. With no caption, the app asks once. `ok`, `default`, or `none` accepts `None` and `3`. A photo that is also missing its source, author, or page asks for that field and for the action in the same reply.
 
 WhatsApp gets `200` before any download or model call, so a slow save does not make Meta send the same message again. Only `ALLOWED_PHONE_NUMBER` is accepted, and each message id is saved once.
 
